@@ -88,9 +88,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "Steem Vault v__VERSION__"
+          releaseName: "SteemVault v__VERSION__"
           releaseBody: |
-            Steem Vault desktop wallet v__VERSION__.
+            SteemVault desktop wallet v__VERSION__.
 
             Downloads:
             - Windows: the `.msi` installer, or the NSIS `-setup.exe`
