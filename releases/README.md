@@ -16,8 +16,8 @@ The Android artifacts below are built and signed locally.
 - Target SDK: 37
 - ABIs: `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`
 - Signature: APK Signature Scheme v2, `CN=Steem Vault, O=SteemPro, OU=Wallet` (covered on every supported Android version, 7.0+)
-- Size: ~34.8 MB
-- SHA-256: `DA5D74E810FAD636C53BACDB51CA2557109F3B0A729CDB592BF5E70DFB5A92C8`
+- Size: ~34.6 MB
+- SHA-256: `446D5C6679714DEB303AFF5D20FBF274FE6B643B2F0720050C9FB5D72455D544`
 
 Install on a connected device:
 
@@ -36,8 +36,8 @@ adb install -r .\SteemVault-0.1.0-universal.apk
 - ABIs: `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`
 - Signature: JAR-signed with the upload key, `CN=Steem Vault, O=SteemPro, OU=Wallet`
 - Upload-key certificate SHA-256: `7A:EE:63:D2:FD:5A:0B:46:70:57:B9:9D:84:C0:C6:8A:E2:16:E0:28:C6:A9:51:E6:AF:75:7F:47:86:3A:33:66`
-- Size: ~20.1 MB
-- SHA-256: `160CA733578659D5BAE677812431D6C51E7D094229ABBF4E3043693E5009B419`
+- Size: ~20.0 MB
+- SHA-256: `D01879A776163C221B676A08C6F980CFD044FB50E5EF175464CB4A6F6FB8A826`
 
 Upload this file in Play Console. On the first upload, enroll in **Play App
 Signing**. Either let Google generate the app signing key and keep this
