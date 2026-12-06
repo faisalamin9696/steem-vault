@@ -37,6 +37,13 @@ steem-rpc = { path = "../steem-rs/crates/steem-rpc", version = "0.1.3" }
 subtle = "2"
 zeroize = "1"
 sha2 = "0.10"
+hkdf = "0.12"
+
+# FIDO2/CTAP2 hardware security keys. Desktop only: the crate talks to the
+# key over USB HID, and Android/iOS builds expose the option as unavailable
+# instead of pretending to support it.
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+ctap-hid-fido2 = "3.6"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

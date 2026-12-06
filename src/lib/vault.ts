@@ -13,7 +13,9 @@ import { KeyRole, OperationTuple } from "../types";
 export const VAULT_META_KEY = "steem_vault_meta_v2";
 export const VAULT_DATA_KEY = "steem_vault_data_v2";
 export const VAULT_BLOB_KEY = "steem_vault_blob_v4";
-export const VAULT_VERSION = 3;
+export const VAULT_VERSION = 4;
+/** Pre-envelope format, still accepted and migrated by Rust on unlock. */
+export const VAULT_VERSION_LEGACY = 3;
 
 const MIN_ARGON2_MEMORY_KIB = 19_456;
 const MAX_ARGON2_MEMORY_KIB = 262_144;
@@ -30,6 +32,19 @@ const LEGACY_SECRET_KEYS = [
   "steem_owner_wif",
 ] as const;
 
+export interface HardwareFactor {
+  label: string;
+  credentialId: string;
+  salt: string;
+  enrolledAt: string;
+}
+
+export interface RecoveryFactor {
+  salt: string;
+  wrappedKey: string;
+  createdAt: string;
+}
+
 export interface VaultMeta {
   version: number;
   kdf: "argon2id";
@@ -42,8 +57,34 @@ export interface VaultMeta {
   /** Argon2 parallelism / lanes. */
   parallelism: number;
   /** Base64 encrypted known plaintext, used to authenticate the password. */
-  verifier: string;
+  verifier?: string;
+  /** v4: base64 data key wrapped by the active factor. */
+  wrappedKey?: string;
+  /** v4: which secret protects `wrappedKey`. */
+  factor?: "password" | "hardware";
+  hardware?: HardwareFactor | null;
+  recovery?: RecoveryFactor | null;
   createdAt: string;
+}
+
+export interface SecurityStatus {
+  platformSupported: boolean;
+  factor: "password" | "hardware";
+  hardware: HardwareFactor | null;
+  hasRecovery: boolean;
+}
+
+export interface HardwareEnableResult {
+  meta: VaultMeta;
+  encryptedData: string;
+  recoveryCode: string;
+  label: string;
+}
+
+export interface RecoveryCodeResult {
+  meta: VaultMeta;
+  encryptedData: string;
+  recoveryCode: string;
 }
 
 export interface LockoutState {
@@ -71,6 +112,10 @@ interface VaultBlob {
 interface RustVaultInitResult {
   meta: VaultMeta;
   encryptedData: string;
+}
+
+interface RustVaultUnlockResult extends RustVaultInitResult {
+  accounts: AccountSummary[];
 }
 
 interface RustVaultImportResult {
@@ -184,7 +229,7 @@ function base64ByteLength(value: string): number {
  * key-derivation work is requested.
  */
 function normalizeMeta(meta: Partial<VaultMeta>): VaultMeta {
-  if (meta.version !== VAULT_VERSION) {
+  if (meta.version !== VAULT_VERSION && meta.version !== VAULT_VERSION_LEGACY) {
     throw new Error("This vault uses an unsupported version.");
   }
   if (meta.kdf !== "argon2id") {
@@ -224,14 +269,89 @@ function normalizeMeta(meta: Partial<VaultMeta>): VaultMeta {
     throw new Error("The vault verifier is malformed or truncated.");
   }
 
+  let wrappedKey: string | undefined;
+  let factor: "password" | "hardware" | undefined;
+  let hardware: HardwareFactor | null = null;
+  let recovery: RecoveryFactor | null = null;
+
+  if (meta.version === VAULT_VERSION) {
+    if (typeof meta.wrappedKey !== "string") {
+      throw new Error("The vault is missing its wrapped data key.");
+    }
+    const wrappedBytes = base64ByteLength(meta.wrappedKey);
+    if (wrappedBytes < 60 || wrappedBytes > 96) {
+      throw new Error("The vault's wrapped data key is malformed.");
+    }
+    if (meta.factor !== "password" && meta.factor !== "hardware") {
+      throw new Error("The vault has an unknown protection factor.");
+    }
+    wrappedKey = meta.wrappedKey;
+    factor = meta.factor;
+
+    if (meta.hardware) {
+      const candidate = meta.hardware as Partial<HardwareFactor>;
+      if (
+        typeof candidate.label !== "string" ||
+        typeof candidate.credentialId !== "string" ||
+        typeof candidate.salt !== "string"
+      ) {
+        throw new Error("The enrolled security key record is malformed.");
+      }
+      const credentialBytes = base64ByteLength(candidate.credentialId);
+      const hardwareSaltBytes = base64ByteLength(candidate.salt);
+      if (credentialBytes < 1 || credentialBytes > 1_024 || hardwareSaltBytes !== 32) {
+        throw new Error("The enrolled security key record is malformed.");
+      }
+      hardware = {
+        label: candidate.label,
+        credentialId: candidate.credentialId,
+        salt: candidate.salt,
+        enrolledAt:
+          typeof candidate.enrolledAt === "string" ? candidate.enrolledAt : "",
+      };
+    }
+    if (factor === "hardware" && !hardware) {
+      throw new Error("This vault requires a security key but has no enrolled key.");
+    }
+
+    if (meta.recovery) {
+      const candidate = meta.recovery as Partial<RecoveryFactor>;
+      if (
+        typeof candidate.salt !== "string" ||
+        typeof candidate.wrappedKey !== "string"
+      ) {
+        throw new Error("The vault recovery record is malformed.");
+      }
+      const recoverySaltBytes = base64ByteLength(candidate.salt);
+      const recoveryWrappedBytes = base64ByteLength(candidate.wrappedKey);
+      if (
+        recoverySaltBytes !== 32 ||
+        recoveryWrappedBytes < 60 ||
+        recoveryWrappedBytes > 96
+      ) {
+        throw new Error("The vault recovery record is malformed.");
+      }
+      recovery = {
+        salt: candidate.salt,
+        wrappedKey: candidate.wrappedKey,
+        createdAt:
+          typeof candidate.createdAt === "string" ? candidate.createdAt : "",
+      };
+    }
+  }
+
   return {
-    version: VAULT_VERSION,
+    version: meta.version,
     kdf: "argon2id",
     salt: meta.salt,
     memoryKib,
     iterations,
     parallelism,
     verifier: meta.verifier,
+    wrappedKey,
+    factor,
+    hardware,
+    recovery,
     createdAt:
       typeof meta.createdAt === "string" && meta.createdAt
         ? meta.createdAt
@@ -323,6 +443,10 @@ class SecureVault {
     memoryKib?: number;
     iterations?: number;
     parallelism?: number;
+    factor?: VaultMeta["factor"];
+    hardwareLabel?: string;
+    hasRecovery?: boolean;
+    version?: number;
   } {
     const meta = this.meta ?? readMeta();
     return {
@@ -334,6 +458,10 @@ class SecureVault {
       memoryKib: meta?.memoryKib,
       iterations: meta?.iterations,
       parallelism: meta?.parallelism,
+      factor: meta?.factor,
+      hardwareLabel: meta?.hardware?.label,
+      hasRecovery: Boolean(meta?.recovery),
+      version: meta?.version,
     };
   }
 
@@ -377,11 +505,14 @@ class SecureVault {
     this.applyCreated(created, []);
   }
 
-  private finishUnlock(summaries: AccountSummary[]): string[] {
-    this.meta = readMeta() ?? this.meta;
-    this.summaries = summaries;
+  private applyUnlocked(result: RustVaultUnlockResult): string[] {
+    this.meta = result.meta;
+    this.summaries = result.accounts;
     this.unlocked = true;
-    return summaries.map((summary) => summary.username);
+    // Rust may have upgraded a v3 vault to the v4 envelope format during this
+    // call; persist the returned metadata and ciphertext together.
+    writeBlob(result.meta, result.encryptedData);
+    return result.accounts.map((summary) => summary.username);
   }
 
   /** Unlock through the isolated native password window. */
@@ -389,8 +520,29 @@ class SecureVault {
     this.clearSession();
     await this.pendingLock;
     try {
-      const summaries = await invoke<AccountSummary[]>("vault_unlock_native");
-      return this.finishUnlock(summaries);
+      const result = await invoke<RustVaultUnlockResult>("vault_unlock_native");
+      return this.applyUnlocked(result);
+    } catch (err) {
+      throw new Error(errorMessage(err));
+    }
+  }
+
+  /**
+   * Unlock with the master password plus a one-time recovery code when the
+   * enrolled security key is lost. The password is still entered natively.
+   */
+  async unlockWithRecovery(recoveryCode: string): Promise<string[]> {
+    if (!recoveryCode.trim()) {
+      throw new Error("Enter your recovery code.");
+    }
+    this.clearSession();
+    await this.pendingLock;
+    try {
+      const result = await invoke<RustVaultUnlockResult>(
+        "vault_unlock_recovery_native",
+        { recoveryCode },
+      );
+      return this.applyUnlocked(result);
     } catch (err) {
       throw new Error(errorMessage(err));
     }
@@ -668,6 +820,59 @@ class SecureVault {
       "vault_change_password_native",
     );
     this.applyCreated(created, this.summaries);
+  }
+
+  /** Protection factor, enrolled key and recovery-code state. */
+  async securityStatus(): Promise<SecurityStatus> {
+    return invoke<SecurityStatus>("vault_security_status");
+  }
+
+  /**
+   * Enrol a USB security key. The master password is entered natively and the
+   * key must be touched. Returns the new metadata plus a one-time recovery
+   * code that the UI shows exactly once.
+   */
+  async enableHardwareKey(): Promise<HardwareEnableResult> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<HardwareEnableResult>("hardware_enable_native");
+    this.meta = result.meta;
+    writeBlob(result.meta, result.encryptedData);
+    return result;
+  }
+
+  /** Replace the enrolled key with the currently connected one. */
+  async rotateHardwareKey(): Promise<HardwareEnableResult> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<HardwareEnableResult>("hardware_rotate_native");
+    this.meta = result.meta;
+    writeBlob(result.meta, result.encryptedData);
+    return result;
+  }
+
+  /** Stop requiring the security key. The password-only vault is kept. */
+  async disableHardwareKey(): Promise<void> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<RustVaultInitResult>("hardware_disable_native");
+    this.applyCreated(result, this.summaries);
+  }
+
+  /** Generate a replacement recovery code. The previous code stops working. */
+  async regenerateRecoveryCode(): Promise<RecoveryCodeResult> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<RecoveryCodeResult>(
+      "recovery_regenerate_native",
+    );
+    this.meta = result.meta;
+    writeBlob(result.meta, result.encryptedData);
+    return result;
   }
 
   /** Current brute-force lockout state, owned by Rust. */

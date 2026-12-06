@@ -5,12 +5,24 @@ A privacy-first Steem wallet for desktop and Android. The UI is React + TypeScri
 ## Security model
 
 - The master password is entered only in a native prompt: an isolated system window on desktop and a native Android `AlertDialog` on mobile. The main wallet WebView never receives it.
-- Vault contents are sealed with AES-256-GCM. The key is derived with Argon2id (256 MiB, 4 passes, 4 lanes) and kept only in a zeroizing Rust session.
+- Vault contents are sealed with AES-256-GCM under a random 32-byte data key. The data key is wrapped by a key derived with Argon2id (256 MiB, 4 passes, 4 lanes) from the master password, and the data key is kept only in a zeroizing Rust session. A hidden password verifier still checks the master password on every unlock.
+- An optional USB FIDO2 security key adds a second factor: the data key is wrapped by HKDF(Argon2id output, the key's CTAP2 `hmac-secret` output). Unlocking then needs the master password **and** a touch on the physical key. A one-time recovery code wraps the same data key for the lost-key case. It is a second high-entropy credential: keep it offline, and the app still asks for the master password when it is used.
 - There is deliberately no OS-keychain fast unlock. Anyone with access to the device still needs the master password.
 - Sensitive operations require native confirmation. Higher-risk operations require the master password again in the native prompt.
 - Only the built-in Steem nodes are accepted: `api.steemit.com`, `api.justyy.com`, `steemd.steemworld.org`, `api.moecki.online`. The Steem testnet node exists only in debug builds and is stripped from production builds.
 - SteemKeychain `.kc` exports can be imported. Rust decrypts the file, validates each key against the on-chain authority, and encrypts the matching keys.
 - The transfer address book stores only recipient names, titles and memos in per-account browser storage — never keys or the master password.
+
+## Hardware security keys
+
+Desktop builds can enrol a USB FIDO2 key from **Settings → Security → Hardware Security Key**. Android exposes the option as unavailable.
+
+- The key must support CTAP2 `hmac-secret` (for example a YubiKey 5 or SoloKey). SteemVault uses the derived 32-byte secret as a real encryption factor, not a cosmetic WebAuthn assertion.
+- Enrolment, rotation, removal and recovery-code regeneration each ask for the master password in the isolated native window. The app then waits for a key touch.
+- The recovery code is shown once and never stored. It replaces only the security key; the master password is still required to unlock. Regenerating it invalidates the previous code.
+- Only USB HID transport is implemented. NFC keys work through their USB connector; direct PCSC/NFC transport is not claimed.
+- A backup exported from a hardware-protected vault also needs the enrolled key (or the recovery code) to restore.
+- On Linux, install the standard FIDO udev rules (for example the `libu2f-udev` package, which provides `70-u2f.rules`) so the key can be opened without root. Windows and macOS need no extra setup.
 
 ## Requirements
 

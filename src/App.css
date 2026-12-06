@@ -6689,3 +6689,80 @@ input[type="number"]::-webkit-inner-spin-button {
     font-size: 0.8rem;
   }
 }
+
+/* Hardware security key */
+.hardware-key-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 16px 0 4px;
+}
+
+.hardware-key-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft, rgba(127, 127, 127, 0.06));
+}
+
+.hardware-key-summary span {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.hardware-key-summary strong {
+  font-size: 0.92rem;
+  color: var(--text);
+}
+
+.hardware-key-requirements {
+  margin: 10px 0 4px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.hardware-recovery-code {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 14px;
+  border: 1px dashed var(--border-focus);
+  border-radius: 10px;
+  background: var(--surface-soft, rgba(127, 127, 127, 0.06));
+}
+
+.hardware-recovery-code code {
+  flex: 1;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 0.9rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  word-break: break-all;
+  color: var(--text);
+  user-select: all;
+}
+
+.hardware-recovery-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.hardware-recovery-ack input {
+  margin-top: 2px;
+}

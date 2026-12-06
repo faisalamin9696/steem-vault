@@ -13,11 +13,14 @@ import {
   vault,
   LockoutState,
 } from "../lib/vault";
+import type { SecurityStatus } from "../lib/vault";
 import { formatDuration } from "../utils/time";
 
 interface AppLockProps {
   /** Opens the isolated native password window. */
   onUnlock: () => Promise<void>;
+  /** Unlocks with the master password plus a recovery code. */
+  onRecoveryUnlock: (recoveryCode: string) => Promise<void>;
   /** Opens the isolated native window in setup mode. */
   onSetup: () => Promise<void>;
   onReset: () => void;
@@ -40,12 +43,23 @@ const PASSWORD_RULES = [
 
 export const AppLock: React.FC<AppLockProps> = ({
   onUnlock,
+  onRecoveryUnlock,
   onSetup,
   onReset,
   isSetupMode,
 }) => {
   const [loginError, setLoginError] = useState("");
   const [isUnlocking, setIsUnlocking] = useState(false);
+
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [recoveryError, setRecoveryError] = useState("");
+  const [isRecovering, setIsRecovering] = useState(false);
+  // The backend reads the authoritative stored vault while locked, so a stale
+  // browser blob cannot hide the security-key or recovery state.
+  const [storedSecurity, setStoredSecurity] = useState<SecurityStatus | null>(
+    null,
+  );
 
   const [signupError, setSignupError] = useState("");
   const [isSettingUp, setIsSettingUp] = useState(false);
@@ -72,9 +86,32 @@ export const AppLock: React.FC<AppLockProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
+  useEffect(() => {
+    if (isSetupMode) return;
+    let active = true;
+    vault
+      .securityStatus()
+      .then((status) => {
+        if (active) setStoredSecurity(status);
+      })
+      .catch(() => {
+        // No stored vault yet; the local metadata is the only source.
+      });
+    return () => {
+      active = false;
+    };
+  }, [isSetupMode]);
+
   const remainingLockoutMs = Math.max(0, lockout.lockedUntil - now);
   const isLockedOut = remainingLockoutMs > 0;
   const attemptsLeft = Math.max(0, lockout.maxAttempts - lockout.failures);
+  const vaultInfo = vault.getInfo();
+  const hardwareRequired = storedSecurity
+    ? storedSecurity.factor === "hardware"
+    : vaultInfo.factor === "hardware";
+  const canRecover = storedSecurity
+    ? storedSecurity.hasRecovery
+    : Boolean(vaultInfo.hasRecovery);
 
   const handleUnlock = async () => {
     setLoginError("");
@@ -97,6 +134,31 @@ export const AppLock: React.FC<AppLockProps> = ({
       await refreshLockout();
     } finally {
       setIsUnlocking(false);
+    }
+  };
+
+  const handleRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecoveryError("");
+    if (!recoveryCode.trim()) {
+      setRecoveryError("Enter your recovery code.");
+      return;
+    }
+    setIsRecovering(true);
+    try {
+      await onRecoveryUnlock(recoveryCode);
+      setRecoveryCode("");
+      setShowRecovery(false);
+      await refreshLockout();
+    } catch (err) {
+      const message =
+        (err as Error).message || "Unable to use this recovery code.";
+      if (!/cancel/i.test(message)) {
+        setRecoveryError(message);
+      }
+      await refreshLockout();
+    } finally {
+      setIsRecovering(false);
     }
   };
 
@@ -161,6 +223,12 @@ export const AppLock: React.FC<AppLockProps> = ({
             <ShieldCheck size={12} />
             AES-256-GCM · Argon2id · 256 MiB · 4 passes
           </div>
+          {!isSetupMode && hardwareRequired && (
+            <div className="security-chip" style={{ marginTop: "8px" }}>
+              <KeyRound size={12} />
+              Security key required · touch it when it blinks
+            </div>
+          )}
         </div>
 
         {!isSetupMode && (
@@ -226,6 +294,89 @@ export const AppLock: React.FC<AppLockProps> = ({
               </button>
             </div>
           </form>
+        )}
+
+        {!isSetupMode && canRecover && (
+          <div
+            style={{
+              marginTop: "20px",
+              paddingTop: "16px",
+              borderTop: "1px solid var(--border)",
+            }}
+          >
+            {!showRecovery ? (
+              <div style={{ textAlign: "center" }}>
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => {
+                    setShowRecovery(true);
+                    setRecoveryError("");
+                  }}
+                >
+                  Lost your security key? Use a recovery code
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleRecovery}>
+                <div className="inline-alert warning" style={{ marginBottom: 12 }}>
+                  <ShieldAlert size={14} />
+                  <span>
+                    A recovery code only replaces the security key. Your master
+                    password is still required in the secure prompt.
+                  </span>
+                </div>
+                <label
+                  htmlFor="recovery-code"
+                  style={{
+                    display: "block",
+                    marginBottom: 6,
+                    fontSize: "0.78rem",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  Recovery code
+                </label>
+                <input
+                  id="recovery-code"
+                  type="text"
+                  className="form-control form-control-no-icon"
+                  placeholder="XXXXX-XXXXX-XXXXX-…"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={recoveryCode}
+                  onChange={(e) => setRecoveryCode(e.target.value)}
+                />
+                {recoveryError && (
+                  <div className="inline-alert danger" style={{ marginTop: 12 }}>
+                    <ShieldAlert size={14} />
+                    <span>{recoveryError}</span>
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    style={{ flex: 1 }}
+                    disabled={isRecovering}
+                  >
+                    {isRecovering ? "Verifying…" : "Unlock with recovery code"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setShowRecovery(false);
+                      setRecoveryCode("");
+                      setRecoveryError("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         )}
 
         {isSetupMode && (

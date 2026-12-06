@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ShieldCheck,
   Lock,
@@ -27,9 +27,13 @@ import {
   Globe,
   Timer,
   Code2,
+  Usb,
+  Copy,
+  Check,
 } from "lucide-react";
 import { KeyRole } from "../types";
 import { vault, VAULT_VERSION } from "../lib/vault";
+import type { SecurityStatus } from "../lib/vault";
 import {
   AppPreferences,
   CurrencyCode,
@@ -111,6 +115,31 @@ export const Settings: React.FC<SettingsProps> = ({
   const [wipeError, setWipeError] = useState("");
   const [isWiping, setIsWiping] = useState(false);
   const [showAboutDetails, setShowAboutDetails] = useState(false);
+
+  const [security, setSecurity] = useState<SecurityStatus | null>(null);
+  const [showHardware, setShowHardware] = useState(false);
+  const [hardwareBusy, setHardwareBusy] = useState(false);
+  const [hardwareError, setHardwareError] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [recoverySaved, setRecoverySaved] = useState(false);
+  const [recoveryCopied, setRecoveryCopied] = useState(false);
+  const [confirmRemoveKey, setConfirmRemoveKey] = useState(false);
+  const [hardwareIntent, setHardwareIntent] = useState<
+    "setup" | "rotate" | "recovery"
+  >("setup");
+
+  const refreshSecurity = async () => {
+    try {
+      setSecurity(await vault.securityStatus());
+    } catch {
+      // The backend reports no vault until one exists; the card stays hidden.
+      setSecurity(null);
+    }
+  };
+
+  useEffect(() => {
+    void refreshSecurity();
+  }, []);
 
   const info = vault.getInfo();
 
@@ -220,7 +249,7 @@ export const Settings: React.FC<SettingsProps> = ({
       setRestoreConfirmed(false);
       onNotify(
         "success",
-        "Encrypted backup restored. Unlock it with the backup's master password.",
+        "Encrypted backup restored. Unlock it with the backup's master password (and its security key or recovery code, if it uses one).",
       );
       // The vault is locked now; send the user back to the unlock screen.
       onLockNow();
@@ -264,6 +293,113 @@ export const Settings: React.FC<SettingsProps> = ({
     onPreferencesChange(DEFAULT_PREFERENCES);
     onNotify("success", "Preferences restored to defaults.");
   };
+
+  const closeHardwareModal = () => {
+    if (recoveryCode && !recoverySaved) return;
+    setShowHardware(false);
+    setHardwareError("");
+    setRecoveryCode("");
+    setRecoverySaved(false);
+    setRecoveryCopied(false);
+  };
+
+  const handleEnableHardware = async () => {
+    setHardwareBusy(true);
+    setHardwareError("");
+    setRecoveryCode("");
+    setRecoverySaved(false);
+    setRecoveryCopied(false);
+    try {
+      const result = await vault.enableHardwareKey();
+      setRecoveryCode(result.recoveryCode);
+      await refreshSecurity();
+      onNotify(
+        "success",
+        `${result.label} is now required to unlock. Save the recovery code shown now.`,
+      );
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
+  const handleRotateHardware = async () => {
+    setHardwareBusy(true);
+    setHardwareError("");
+    try {
+      const result = await vault.rotateHardwareKey();
+      await refreshSecurity();
+      setShowHardware(false);
+      onNotify("success", `Security key replaced with ${result.label}.`);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
+  const handleDisableHardware = async () => {
+    setHardwareBusy(true);
+    setHardwareError("");
+    try {
+      await vault.disableHardwareKey();
+      setRecoveryCode("");
+      setConfirmRemoveKey(false);
+      setShowHardware(false);
+      await refreshSecurity();
+      onNotify("success", "Security-key requirement removed.");
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
+  const handleRegenerateRecovery = async () => {
+    setHardwareIntent("recovery");
+    setConfirmRemoveKey(false);
+    setShowHardware(true);
+    setHardwareBusy(true);
+    setHardwareError("");
+    setRecoveryCode("");
+    setRecoverySaved(false);
+    setRecoveryCopied(false);
+    try {
+      const result = await vault.regenerateRecoveryCode();
+      setRecoveryCode(result.recoveryCode);
+      await refreshSecurity();
+      onNotify("success", "New recovery code generated. The old one no longer works.");
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
+  const copyRecoveryCode = async () => {
+    try {
+      await navigator.clipboard.writeText(recoveryCode);
+      setRecoveryCopied(true);
+    } catch {
+      setHardwareError("Copy failed. Select the code and copy it manually.");
+    }
+  };
+
+  const hardwareEnabled = Boolean(security?.hardware);
+  const hardwareSupported = security?.platformSupported ?? false;
 
   const renderSecurity = () => (
     <>
@@ -355,6 +491,9 @@ export const Settings: React.FC<SettingsProps> = ({
               <span>
                 Your current and new passwords are entered in an isolated system
                 window. This page never receives them.
+                {hardwareEnabled
+                  ? " You will also touch your security key, because it wraps the vault key."
+                  : ""}
               </span>
             </div>
 
@@ -529,6 +668,139 @@ export const Settings: React.FC<SettingsProps> = ({
               day-to-day use when possible.
             </span>
           </div>
+        </div>
+
+        <div className="glass-card span-2 hardware-key-card">
+          <div className="settings-card-head">
+            <h3 className="card-title" style={{ marginBottom: 0 }}>
+              <Usb size={18} style={{ color: "var(--primary)" }} />
+              Hardware Security Key
+            </h3>
+            <span
+              className={`settings-status-pill ${
+                hardwareEnabled ? "ok" : "warn"
+              }`}
+            >
+              <span className="settings-status-dot" />
+              {hardwareEnabled ? "Enrolled" : "Not enabled"}
+            </span>
+          </div>
+
+          <p className="settings-hint">
+            Add a USB FIDO2 key as a second factor. Unlocking then needs your
+            master password <strong>and</strong> a touch on the physical key.
+            The key never stores your wallet keys.
+          </p>
+
+          {!hardwareSupported ? (
+            <div className="inline-alert warning" style={{ marginTop: 14 }}>
+              <AlertTriangle size={14} />
+              <span>
+                Hardware security keys are available in the desktop app. Use the
+                offline encrypted backup on this platform instead.
+              </span>
+            </div>
+          ) : hardwareEnabled ? (
+            <>
+              <div className="hardware-key-summary">
+                <div>
+                  <span>Enrolled key</span>
+                  <strong>{security?.hardware?.label || "Security key"}</strong>
+                </div>
+                <div>
+                  <span>Recovery code</span>
+                  <strong>{security?.hasRecovery ? "Active" : "Not set"}</strong>
+                </div>
+              </div>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={hardwareBusy}
+                  onClick={() => {
+                    setHardwareIntent("rotate");
+                    setConfirmRemoveKey(false);
+                    setShowHardware(true);
+                    setHardwareError("");
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  Replace Key
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={hardwareBusy}
+                  onClick={handleRegenerateRecovery}
+                >
+                  <KeyRound size={14} />
+                  New Recovery Code
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={hardwareBusy}
+                  onClick={() => setConfirmRemoveKey(true)}
+                >
+                  <Trash2 size={14} />
+                  Remove Requirement
+                </button>
+              </div>
+              {confirmRemoveKey && (
+                <div className="inline-alert warning" style={{ marginTop: 14 }}>
+                  <AlertTriangle size={14} />
+                  <span>
+                    Remove the security-key requirement? The vault will unlock
+                    with the master password only, and the recovery code is
+                    deleted. Your master password is asked once more in the
+                    secure window.
+                  </span>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setConfirmRemoveKey(false)}
+                      disabled={hardwareBusy}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={handleDisableHardware}
+                      disabled={hardwareBusy}
+                    >
+                      {hardwareBusy ? "Waiting for secure prompt…" : "Remove"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setHardwareIntent("setup");
+                  setShowHardware(true);
+                  setHardwareError("");
+                  setRecoveryCode("");
+                  setRecoverySaved(false);
+                }}
+              >
+                <Usb size={14} />
+                Set Up Security Key
+              </button>
+            </div>
+          )}
+
+          {hardwareError && (
+            <div className="inline-alert danger" style={{ marginTop: 14 }}>
+              <AlertTriangle size={14} />
+              <span>{hardwareError}</span>
+            </div>
+          )}
         </div>
 
         <div className="glass-card span-2 settings-danger">
@@ -872,6 +1144,9 @@ export const Settings: React.FC<SettingsProps> = ({
               The backup file is encrypted with your master password. Store it
               offline in a safe place. Anyone with the file and your password can
               access your keys.
+              {hardwareEnabled
+                ? " Because this vault also requires a security key, restoring the backup needs that key or your saved recovery code."
+                : ""}
             </p>
             <form onSubmit={handleExportBackup}>
               <div className="inline-alert info" style={{ marginBottom: 14 }}>
@@ -1255,6 +1530,175 @@ export const Settings: React.FC<SettingsProps> = ({
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {showHardware && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="hardware-title"
+        >
+          <div className="modal-card" style={{ maxWidth: "560px" }}>
+            <div className="modal-header">
+              <div className="modal-icon">
+                <Usb size={20} />
+              </div>
+              <h3 className="modal-title" id="hardware-title">
+                {recoveryCode
+                  ? "Save your recovery code"
+                  : hardwareIntent === "rotate"
+                    ? "Replace security key"
+                    : hardwareIntent === "recovery"
+                      ? "New recovery code"
+                      : "Set up security key"}
+              </h3>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={closeHardwareModal}
+                disabled={Boolean(recoveryCode && !recoverySaved)}
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+
+            {recoveryCode ? (
+              <>
+                <div className="modal-body-text">
+                  <p>
+                    This code replaces the security key if it is lost or
+                    damaged. It is shown once and is not stored by the app.
+                  </p>
+                  <div className="hardware-recovery-code">
+                    <code>{recoveryCode}</code>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={copyRecoveryCode}
+                    >
+                      {recoveryCopied ? <Check size={14} /> : <Copy size={14} />}
+                      {recoveryCopied ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <div className="inline-alert warning">
+                    <AlertTriangle size={14} />
+                    <span>
+                      Treat this code like a second master password. Write it
+                      down and keep it offline. Anyone who has it and a copy of
+                      this device&apos;s vault file can decrypt the vault. The
+                      app still asks for your master password when you use it.
+                      Losing it cannot be undone.
+                    </span>
+                  </div>
+                  <label className="hardware-recovery-ack">
+                    <input
+                      type="checkbox"
+                      checked={recoverySaved}
+                      onChange={(e) => setRecoverySaved(e.target.checked)}
+                    />
+                    <span>I have saved this recovery code somewhere safe.</span>
+                  </label>
+                </div>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!recoverySaved}
+                    onClick={closeHardwareModal}
+                  >
+                    Done
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="modal-body-text">
+                  {hardwareIntent === "rotate" ? (
+                    <p>
+                      Connect the new FIDO2 key, then continue. Enter your master
+                      password and touch the new key when it blinks. The old key
+                      stops working for this vault.
+                    </p>
+                  ) : hardwareIntent === "recovery" ? (
+                    <p>
+                      Generating a new recovery code replaces the current one.
+                      Enter your master password in the secure window; the old
+                      code stops working immediately. No key touch is needed.
+                    </p>
+                  ) : (
+                    <>
+                      <p>
+                        SteemVault uses the key&apos;s CTAP2
+                        <strong> hmac-secret </strong>
+                        capability, so the key contributes a real encryption
+                        secret rather than a cosmetic login gesture.
+                      </p>
+                      <ul className="hardware-key-requirements">
+                        <li>A FIDO2 USB key that supports hmac-secret (for example YubiKey 5 or SoloKey).</li>
+                        <li>Your master password, entered in the isolated system window.</li>
+                        <li>One touch on the key when it blinks.</li>
+                        <li>You will get a one-time recovery code for a lost key.</li>
+                      </ul>
+                    </>
+                  )}
+
+                  {hardwareBusy && (
+                    <div className="inline-alert info">
+                      {hardwareIntent === "recovery" ? (
+                        <Lock size={14} />
+                      ) : (
+                        <Usb size={14} />
+                      )}
+                      <span>
+                        {hardwareIntent === "recovery"
+                          ? "Waiting for the secure password prompt…"
+                          : "Waiting for the security key. Touch it when it blinks."}
+                      </span>
+                    </div>
+                  )}
+
+                  {hardwareError && (
+                    <div className="inline-alert danger">
+                      <AlertTriangle size={14} />
+                      <span>{hardwareError}</span>
+                    </div>
+                  )}
+                </div>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={closeHardwareModal}
+                    disabled={hardwareBusy}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={
+                      hardwareIntent === "rotate"
+                        ? handleRotateHardware
+                        : hardwareIntent === "recovery"
+                          ? handleRegenerateRecovery
+                          : handleEnableHardware
+                    }
+                    disabled={hardwareBusy}
+                  >
+                    {hardwareBusy
+                      ? "Waiting…"
+                      : hardwareIntent === "rotate"
+                        ? "Replace key"
+                        : hardwareIntent === "recovery"
+                          ? "Generate new code"
+                          : "Enable security key"}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

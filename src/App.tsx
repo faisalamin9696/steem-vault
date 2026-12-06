@@ -315,8 +315,7 @@ function App() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [handleLockNow]);
 
-  const handleUnlock = async () => {
-    const names = await vault.unlockWithPrompt();
+  const applyUnlockedAccounts = (names: string[]) => {
     setIsVaultUnlocked(true);
     setIsSetupMode(false);
     mergeSavedAccounts(names);
@@ -329,7 +328,21 @@ function App() {
       setAccountName("");
       setIsLoggedIn(false);
     }
+  };
+
+  const handleUnlock = async () => {
+    const names = await vault.unlockWithPrompt();
+    applyUnlockedAccounts(names);
     showNotification("success", "Wallet unlocked successfully.");
+  };
+
+  const handleRecoveryUnlock = async (recoveryCode: string) => {
+    const names = await vault.unlockWithRecovery(recoveryCode);
+    applyUnlockedAccounts(names);
+    showNotification(
+      "success",
+      "Wallet recovered. Enrol a new security key or remove the requirement in Settings.",
+    );
   };
 
   const handleSetup = async () => {
@@ -1003,6 +1016,7 @@ function App() {
     return (
       <AppLock
         onUnlock={handleUnlock}
+        onRecoveryUnlock={handleRecoveryUnlock}
         onSetup={handleSetup}
         onReset={handleResetWallet}
         isSetupMode={isSetupMode}

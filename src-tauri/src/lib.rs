@@ -28,6 +28,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,10 +47,17 @@ use steem_core::{
 };
 use steem_rpc::RpcClient;
 
+mod hardware;
 mod os_events;
 
-const VAULT_VERSION: u32 = 3;
+/// Current on-disk format: envelope encryption (v4).
+const VAULT_VERSION: u32 = 4;
+/// Pre-envelope format. It is still accepted and migrated on unlock.
+const VAULT_VERSION_LEGACY: u32 = 3;
 const KDF_ARGON2ID: &str = "argon2id";
+const FACTOR_PASSWORD: &str = "password";
+const FACTOR_HARDWARE: &str = "hardware";
+const RECOVERY_CODE_BYTES: usize = 20;
 
 // 256 MiB memory, 4 passes, 4 lanes. This is deliberately well above the
 // OWASP minimum and makes GPU/ASIC offline guessing extremely expensive.
@@ -138,6 +146,31 @@ fn resolve_chain_id(client: &RpcClient, node_url: &str) -> ChainId {
     }
 }
 
+/// A security key enrolled for this vault. The HMAC output itself is never
+/// stored: the key derives it again from `salt` on every unlock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareFactor {
+    pub label: String,
+    /// Base64 credential id created on the key.
+    pub credential_id: String,
+    /// Base64 32-byte hmac-secret salt.
+    pub salt: String,
+    pub enrolled_at: String,
+}
+
+/// A one-time recovery code that wraps the data key. It is a fallback for a
+/// lost security key; the master password is still required to unlock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryFactor {
+    /// Base64 32-byte HKDF salt.
+    pub salt: String,
+    /// Base64 wrapped data key (nonce || ciphertext || tag).
+    pub wrapped_key: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultMeta {
@@ -151,8 +184,20 @@ pub struct VaultMeta {
     pub iterations: u32,
     /// Argon2 parallelism / lanes.
     pub parallelism: u32,
-    /// Base64 encrypted verifier (nonce || ciphertext || tag).
-    pub verifier: String,
+    /// Base64 encrypted known plaintext. It authenticates the master password
+    /// for both v3 and v4 vaults without revealing the data key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
+    /// v4: base64 data key wrapped by the active factor's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_key: Option<String>,
+    /// v4: `password` or `hardware`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareFactor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryFactor>,
     pub created_at: String,
 }
 
@@ -161,6 +206,48 @@ pub struct VaultMeta {
 pub struct VaultInitResult {
     pub meta: VaultMeta,
     pub encrypted_data: String,
+}
+
+/// Unlock result. It carries the (possibly migrated) format so the webview can
+/// replace its stored blob after a v3 -> v4 upgrade.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultUnlockResult {
+    pub meta: VaultMeta,
+    pub encrypted_data: String,
+    pub accounts: Vec<AccountSummary>,
+}
+
+struct UnlockedVault {
+    meta: VaultMeta,
+    encrypted_data: String,
+    accounts: Vec<AccountSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityStatus {
+    pub platform_supported: bool,
+    pub factor: String,
+    pub hardware: Option<HardwareFactor>,
+    pub has_recovery: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareEnableResult {
+    pub meta: VaultMeta,
+    pub encrypted_data: String,
+    pub recovery_code: String,
+    pub label: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryCodeResult {
+    pub meta: VaultMeta,
+    pub encrypted_data: String,
+    pub recovery_code: String,
 }
 
 /// What the webview is allowed to know about an account. It never contains a
@@ -672,8 +759,112 @@ fn decode_salt(meta: &VaultMeta) -> Result<Vec<u8>, String> {
     Ok(salt)
 }
 
+fn random_key() -> [u8; KEY_BYTES] {
+    let mut key = [0u8; KEY_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    key
+}
+
+/// HKDF-SHA256 helper used for factor combination and recovery keys.
+fn hkdf_key(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; KEY_BYTES] {
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), ikm);
+    let mut okm = [0u8; KEY_BYTES];
+    // Expanding 32 bytes can never exceed HKDF's output limit.
+    hkdf.expand(info, &mut okm)
+        .expect("32-byte HKDF output is always valid");
+    okm
+}
+
+/// The hardware factor key is HKDF(master-password key, key's HMAC output).
+/// Both secrets are required: neither the password nor the physical key alone
+/// can reconstruct it.
+fn combine_hardware(password_key: &[u8; KEY_BYTES], hmac_output: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
+    hkdf_key(
+        password_key,
+        hmac_output,
+        b"steemvault-hardware-factor-v1",
+    )
+}
+
+fn wrap_key(kek: &[u8; KEY_BYTES], data_key: &[u8; KEY_BYTES]) -> Result<String, String> {
+    encrypt_bytes(kek, data_key)
+}
+
+fn unwrap_key(kek: &[u8; KEY_BYTES], wrapped: &str) -> Result<[u8; KEY_BYTES], String> {
+    let raw = decrypt_bytes(kek, wrapped)?;
+    if raw.len() != KEY_BYTES {
+        return Err("The vault data key is malformed.".to_string());
+    }
+    let mut key = [0u8; KEY_BYTES];
+    key.copy_from_slice(&raw);
+    Ok(key)
+}
+
+fn decode_meta_key(value: &str) -> Result<[u8; KEY_BYTES], String> {
+    let decoded = STANDARD
+        .decode(value)
+        .map_err(|_| "The vault contains an invalid recovery salt.".to_string())?;
+    if decoded.len() != KEY_BYTES {
+        return Err("The vault contains a malformed recovery salt.".to_string());
+    }
+    let mut key = [0u8; KEY_BYTES];
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
+fn generate_recovery_code() -> String {
+    let mut raw = [0u8; RECOVERY_CODE_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    hex::encode_upper(raw)
+}
+
+/// Strip the display separators and validate a recovery code.
+fn parse_recovery_code(code: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = code
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-')
+        .collect();
+    let expected = RECOVERY_CODE_BYTES * 2;
+    if cleaned.len() != expected || !cleaned.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Recovery codes are {expected} hexadecimal characters. Check the code and try again."
+        ));
+    }
+    hex::decode(cleaned).map_err(|_| "The recovery code is not valid hexadecimal.".to_string())
+}
+
+fn recovery_kek(code: &str, salt: &[u8]) -> Result<[u8; KEY_BYTES], String> {
+    let secret = parse_recovery_code(code)?;
+    Ok(hkdf_key(
+        &secret,
+        salt,
+        b"steemvault-recovery-factor-v1",
+    ))
+}
+
+fn new_recovery(code: &str, data_key: &[u8; KEY_BYTES]) -> Result<RecoveryFactor, String> {
+    let mut salt = [0u8; KEY_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let kek = recovery_kek(code, &salt)?;
+    Ok(RecoveryFactor {
+        salt: STANDARD.encode(salt),
+        wrapped_key: wrap_key(&kek, data_key)?,
+        created_at: now_ms().to_string(),
+    })
+}
+
+fn format_recovery_code(code: &str) -> String {
+    let upper = code.to_ascii_uppercase();
+    upper
+        .as_bytes()
+        .chunks(5)
+        .map(|chunk| String::from_utf8_lossy(chunk).to_string())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 fn validate_meta(meta: &VaultMeta) -> Result<(), String> {
-    if meta.version != VAULT_VERSION || meta.kdf != KDF_ARGON2ID {
+    if !matches!(meta.version, VAULT_VERSION | VAULT_VERSION_LEGACY) || meta.kdf != KDF_ARGON2ID {
         return Err("Unsupported vault format. Re-import or reset the wallet.".to_string());
     }
     // Bound attacker-controlled KDF parameters so a tampered vault or a
@@ -691,8 +882,48 @@ fn validate_meta(meta: &VaultMeta) -> Result<(), String> {
     }
     // The verifier is nonce (12) + tag (16) + known plaintext. Reject a
     // tampered metadata blob that would make the verifier decode unbounded.
-    if meta.verifier.len() < 40 || meta.verifier.len() > 256 {
+    let verifier = meta
+        .verifier
+        .as_deref()
+        .ok_or_else(|| "Vault metadata is missing its password verifier.".to_string())?;
+    if verifier.len() < 40 || verifier.len() > 256 {
         return Err("Vault metadata has an invalid password verifier.".to_string());
+    }
+    if meta.version == VAULT_VERSION {
+        let wrapped = meta
+            .wrapped_key
+            .as_deref()
+            .ok_or_else(|| "Vault metadata is missing its wrapped data key.".to_string())?;
+        let wrapped_bytes = STANDARD
+            .decode(wrapped)
+            .map_err(|_| "Vault metadata has an invalid wrapped data key.".to_string())?;
+        if wrapped_bytes.len() < NONCE_BYTES + 16 + KEY_BYTES || wrapped_bytes.len() > 96 {
+            return Err("Vault metadata has a malformed wrapped data key.".to_string());
+        }
+        match meta.factor.as_deref() {
+            Some(FACTOR_PASSWORD) => {}
+            Some(FACTOR_HARDWARE) => {
+                if meta.hardware.is_none() {
+                    return Err(
+                        "This vault requires a security key but has no enrolled key.".to_string()
+                    );
+                }
+            }
+            _ => return Err("Vault metadata has an unknown protection factor.".to_string()),
+        }
+        if let Some(hw) = &meta.hardware {
+            hardware::credential_id_from_b64(&hw.credential_id)?;
+            hardware::salt_from_b64(&hw.salt)?;
+        }
+        if let Some(recovery) = &meta.recovery {
+            decode_meta_key(&recovery.salt)?;
+            let wrapped = STANDARD
+                .decode(&recovery.wrapped_key)
+                .map_err(|_| "The vault recovery key is malformed.".to_string())?;
+            if wrapped.len() < NONCE_BYTES + 16 + KEY_BYTES || wrapped.len() > 96 {
+                return Err("The vault recovery key is malformed.".to_string());
+            }
+        }
     }
     decode_salt(meta)?;
     Ok(())
@@ -716,12 +947,30 @@ fn derive_session_key(
 
 /// Constant-time check that a derived key decrypts the stored verifier.
 fn password_matches(key: &[u8; KEY_BYTES], meta: &VaultMeta) -> bool {
-    decrypt_bytes(key, &meta.verifier)
+    meta.verifier
+        .as_deref()
+        .and_then(|verifier| decrypt_bytes(key, verifier).ok())
         .map(|verifier| verifier.as_slice().ct_eq(VERIFIER_PLAINTEXT).unwrap_u8() == 1)
         .unwrap_or(false)
 }
 
-fn new_meta(salt: &[u8], verifier: String, created_at: String) -> VaultMeta {
+/// Ask the enrolled key for its hmac-secret output.
+fn hardware_output(meta: &VaultMeta) -> Result<[u8; KEY_BYTES], String> {
+    let record = meta
+        .hardware
+        .as_ref()
+        .ok_or_else(|| "This vault has no enrolled security key.".to_string())?;
+    let credential_id = hardware::credential_id_from_b64(&record.credential_id)?;
+    let salt = hardware::salt_from_b64(&record.salt)?;
+    hardware::assert(&credential_id, &salt)
+}
+
+fn new_meta(
+    salt: &[u8],
+    verifier: String,
+    wrapped_key: String,
+    created_at: String,
+) -> VaultMeta {
     VaultMeta {
         version: VAULT_VERSION,
         kdf: KDF_ARGON2ID.to_string(),
@@ -729,9 +978,86 @@ fn new_meta(salt: &[u8], verifier: String, created_at: String) -> VaultMeta {
         memory_kib: ARGON2_MEMORY_KIB,
         iterations: ARGON2_ITERATIONS,
         parallelism: ARGON2_PARALLELISM,
-        verifier,
+        verifier: Some(verifier),
+        wrapped_key: Some(wrapped_key),
+        factor: Some(FACTOR_PASSWORD.to_string()),
+        hardware: None,
+        recovery: None,
         created_at,
     }
+}
+
+/// Resolve the data-encryption key for the metadata's protection factor.
+fn resolve_data_key(
+    password_key: &[u8; KEY_BYTES],
+    meta: &VaultMeta,
+    hardware_output: Option<[u8; KEY_BYTES]>,
+) -> Result<[u8; KEY_BYTES], String> {
+    if meta.version == VAULT_VERSION_LEGACY {
+        return Ok(*password_key);
+    }
+    let factor = meta
+        .factor
+        .as_deref()
+        .ok_or_else(|| "Vault metadata is missing its protection factor.".to_string())?;
+    let kek = match factor {
+        FACTOR_PASSWORD => *password_key,
+        FACTOR_HARDWARE => {
+            let output = hardware_output
+                .ok_or_else(|| "Touch your enrolled security key to unlock.".to_string())?;
+            combine_hardware(password_key, &output)
+        }
+        _ => return Err("Unsupported vault protection factor.".to_string()),
+    };
+    let wrapped = meta
+        .wrapped_key
+        .as_deref()
+        .ok_or_else(|| "Vault metadata is missing its wrapped data key.".to_string())?;
+    unwrap_key(&kek, wrapped)
+}
+
+/// Decrypt and install a session. A v3 vault is upgraded to the v4 envelope
+/// format in the same step, so existing vaults keep their password.
+fn unlock_with_key(
+    password_key: &[u8; KEY_BYTES],
+    mut meta: VaultMeta,
+    mut encrypted_data: String,
+    hardware_output: Option<[u8; KEY_BYTES]>,
+) -> Result<UnlockedVault, String> {
+    let legacy = meta.version == VAULT_VERSION_LEGACY;
+    let data_key = resolve_data_key(password_key, &meta, hardware_output)?;
+
+    let plaintext = decrypt_bytes(&data_key, &encrypted_data)?;
+    let data = Zeroizing::new(
+        String::from_utf8(plaintext)
+            .map_err(|_| "Vault payload is not valid UTF-8.".to_string())?,
+    );
+    let (normalized, accounts) = normalize_vault_json(data.as_str())?;
+    let normalized = Zeroizing::new(normalized.to_string());
+
+    if legacy {
+        let wrapped = wrap_key(password_key, &data_key)?;
+        meta.version = VAULT_VERSION;
+        meta.factor = Some(FACTOR_PASSWORD.to_string());
+        meta.wrapped_key = Some(wrapped);
+        meta.hardware = None;
+        meta.recovery = None;
+        encrypted_data = encrypt_bytes(&data_key, normalized.as_bytes())?;
+    }
+
+    *SESSION
+        .lock()
+        .map_err(|_| "Vault state is unavailable.".to_string())? = Some(VaultSession {
+        key: data_key,
+        meta: meta.clone(),
+        accounts: normalized,
+    });
+
+    Ok(UnlockedVault {
+        meta,
+        encrypted_data,
+        accounts: account_summaries(&accounts),
+    })
 }
 
 fn vault_init_blocking(password: String, data: String) -> Result<VaultInitResult, String> {
@@ -742,21 +1068,23 @@ fn vault_init_blocking(password: String, data: String) -> Result<VaultInitResult
     let mut salt = [0u8; SALT_BYTES];
     rand::rngs::OsRng.fill_bytes(&mut salt);
 
-    let key = Zeroizing::new(derive_key(
+    let password_key = Zeroizing::new(derive_key(
         &password,
         &salt,
         ARGON2_MEMORY_KIB,
         ARGON2_ITERATIONS,
         ARGON2_PARALLELISM,
     )?);
-    let verifier = encrypt_bytes(&key, VERIFIER_PLAINTEXT)?;
-    let encrypted_data = encrypt_bytes(&key, data.as_bytes())?;
-    let meta = new_meta(&salt, verifier, String::new());
+    let data_key = random_key();
+    let verifier = encrypt_bytes(&password_key, VERIFIER_PLAINTEXT)?;
+    let wrapped_key = wrap_key(&password_key, &data_key)?;
+    let encrypted_data = encrypt_bytes(&data_key, data.as_bytes())?;
+    let meta = new_meta(&salt, verifier, wrapped_key, String::new());
 
     *SESSION
         .lock()
         .map_err(|_| "Vault state is unavailable.".to_string())? = Some(VaultSession {
-        key: *key,
+        key: data_key,
         meta: meta.clone(),
         accounts: data,
     });
@@ -771,33 +1099,26 @@ fn vault_unlock_blocking(
     password: String,
     meta: VaultMeta,
     encrypted_data: String,
-) -> Result<Vec<AccountSummary>, String> {
+) -> Result<UnlockedVault, String> {
     validate_password(&password)?;
     validate_ciphertext(&encrypted_data)?;
     let password = Zeroizing::new(password);
     validate_meta(&meta)?;
 
-    let key = derive_session_key(&password, &meta)?;
-    if !password_matches(&key, &meta) {
+    let password_key = derive_session_key(&password, &meta)?;
+    if !password_matches(&password_key, &meta) {
         return Err(INCORRECT_PASSWORD.to_string());
     }
 
-    let plaintext = decrypt_bytes(&key, &encrypted_data)?;
-    let data = Zeroizing::new(
-        String::from_utf8(plaintext)
-            .map_err(|_| "Vault payload is not valid UTF-8.".to_string())?,
-    );
-    let (normalized, accounts) = normalize_vault_json(data.as_str())?;
+    let output = if meta.version == VAULT_VERSION
+        && meta.factor.as_deref() == Some(FACTOR_HARDWARE)
+    {
+        Some(hardware_output(&meta)?)
+    } else {
+        None
+    };
 
-    *SESSION
-        .lock()
-        .map_err(|_| "Vault state is unavailable.".to_string())? = Some(VaultSession {
-        key: *key,
-        meta,
-        accounts: Zeroizing::new(normalized.to_string()),
-    });
-
-    Ok(account_summaries(&accounts))
+    unlock_with_key(&password_key, meta, encrypted_data, output)
 }
 
 /// Decrypt a vault payload without installing it as the active session.
@@ -812,12 +1133,21 @@ fn vault_preview_blocking(
     let password = Zeroizing::new(password);
     validate_meta(&meta)?;
 
-    let key = derive_session_key(&password, &meta)?;
-    if !password_matches(&key, &meta) {
+    let password_key = derive_session_key(&password, &meta)?;
+    if !password_matches(&password_key, &meta) {
         return Err(INCORRECT_PASSWORD.to_string());
     }
 
-    let plaintext = decrypt_bytes(&key, &encrypted_data)?;
+    let output = if meta.version == VAULT_VERSION
+        && meta.factor.as_deref() == Some(FACTOR_HARDWARE)
+    {
+        Some(hardware_output(&meta)?)
+    } else {
+        None
+    };
+    let data_key = resolve_data_key(&password_key, &meta, output)?;
+
+    let plaintext = decrypt_bytes(&data_key, &encrypted_data)?;
     let data = Zeroizing::new(
         String::from_utf8(plaintext)
             .map_err(|_| "Vault payload is not valid UTF-8.".to_string())?,
@@ -835,7 +1165,7 @@ fn vault_change_password_blocking(
     let current_password = Zeroizing::new(current_password);
     let new_password = Zeroizing::new(new_password);
 
-    let (current_meta, current_key, accounts) = {
+    let (current_meta, data_key, accounts) = {
         let guard = SESSION
             .lock()
             .map_err(|_| "Vault state is unavailable.".to_string())?;
@@ -844,14 +1174,14 @@ fn vault_change_password_blocking(
             .ok_or_else(|| "Vault is locked.".to_string())?;
         (
             session.meta.clone(),
-            Zeroizing::new(session.key),
+            session.key,
             Zeroizing::new(session.accounts.to_string()),
         )
     };
 
     // Prove the caller knows the current password before rotating the key.
-    let derived = derive_session_key(&current_password, &current_meta)?;
-    if derived.as_slice().ct_eq(current_key.as_slice()).unwrap_u8() != 1 {
+    let current_key = derive_session_key(&current_password, &current_meta)?;
+    if !password_matches(&current_key, &current_meta) {
         return Err("Current master password is incorrect.".to_string());
     }
 
@@ -865,13 +1195,27 @@ fn vault_change_password_blocking(
         ARGON2_PARALLELISM,
     )?);
     let verifier = encrypt_bytes(&new_key, VERIFIER_PLAINTEXT)?;
-    let encrypted_data = encrypt_bytes(&new_key, accounts.as_bytes())?;
-    let meta = new_meta(&new_salt, verifier, current_meta.created_at);
+
+    // With a hardware factor the wrapping key also needs the key's HMAC
+    // output, so changing the password asks for a touch.
+    let wrapping_key = if current_meta.factor.as_deref() == Some(FACTOR_HARDWARE) {
+        combine_hardware(&new_key, &hardware_output(&current_meta)?)
+    } else {
+        *new_key
+    };
+    let wrapped_key = wrap_key(&wrapping_key, &data_key)?;
+    let encrypted_data = encrypt_bytes(&data_key, accounts.as_bytes())?;
+
+    let mut meta = current_meta;
+    meta.version = VAULT_VERSION;
+    meta.salt = STANDARD.encode(new_salt);
+    meta.verifier = Some(verifier);
+    meta.wrapped_key = Some(wrapped_key);
 
     *SESSION
         .lock()
         .map_err(|_| "Vault state is unavailable.".to_string())? = Some(VaultSession {
-        key: *new_key,
+        key: data_key,
         meta: meta.clone(),
         accounts,
     });
@@ -943,7 +1287,7 @@ async fn vault_init_native(app: AppHandle, data: String) -> Result<VaultInitResu
     .map_err(|err| format!("Vault task failed: {err}"))?
 }
 
-fn vault_unlock_stored(app: &AppHandle, password: String) -> Result<Vec<AccountSummary>, String> {
+fn vault_unlock_stored(app: &AppHandle, password: String) -> Result<VaultUnlockResult, String> {
     let stored = read_stored_vault(app)?
         .ok_or_else(|| "No vault is configured on this device.".to_string())?;
     let fingerprint = vault_fingerprint(&stored.meta, &stored.encrypted_data)?;
@@ -954,40 +1298,166 @@ fn vault_unlock_stored(app: &AppHandle, password: String) -> Result<Vec<AccountS
     }
     let path = lockout_path(app)?;
     ensure_not_locked(&path)?;
-    let next_meta = stored.meta.clone();
-    let next_data = stored.encrypted_data.clone();
     match vault_unlock_blocking(password, stored.meta, stored.encrypted_data) {
-        Ok(data) => {
-            if let Err(error) = write_stored_vault(app, &next_meta, &next_data) {
+        Ok(unlocked) => {
+            // The meta may have been upgraded from v3 to v4 during this call.
+            if let Err(error) = write_stored_vault(app, &unlocked.meta, &unlocked.encrypted_data) {
                 lock_session();
                 return Err(error);
             }
+            let fingerprint = vault_fingerprint(&unlocked.meta, &unlocked.encrypted_data)?;
             if let Err(error) = write_vault_identity(app, &fingerprint) {
                 lock_session();
                 return Err(error);
             }
             clear_failures(&path);
-            Ok(data)
+            Ok(VaultUnlockResult {
+                meta: unlocked.meta,
+                encrypted_data: unlocked.encrypted_data,
+                accounts: unlocked.accounts,
+            })
         }
         Err(err) => {
-            let state = record_failure(&path);
-            Err(attempt_message(err, &state))
+            if err == INCORRECT_PASSWORD {
+                let state = record_failure(&path);
+                Err(attempt_message(err, &state))
+            } else {
+                Err(err)
+            }
         }
     }
 }
 
+/// True when the stored vault needs a physical key as well as the password.
+fn stored_vault_needs_key(app: &AppHandle) -> bool {
+    read_stored_vault(app)
+        .ok()
+        .flatten()
+        .map(|stored| {
+            stored.meta.version == VAULT_VERSION
+                && stored.meta.factor.as_deref() == Some(FACTOR_HARDWARE)
+        })
+        .unwrap_or(false)
+}
+
 /// Unlock the device vault after the master password is entered in the
-/// isolated native window.
+/// isolated native window. When a security key is enrolled, the same command
+/// then asks for a touch and combines both factors.
 #[tauri::command]
-async fn vault_unlock_native(app: AppHandle) -> Result<Vec<AccountSummary>, String> {
+async fn vault_unlock_native(app: AppHandle) -> Result<VaultUnlockResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let message = if stored_vault_needs_key(&app) {
+            "Enter your master password, then touch your security key when it blinks."
+        } else {
+            "Enter your master password to unlock the wallet."
+        };
+        let answer = prompt_native_password(&app, "confirm", "Unlock Steem Vault", message)?;
+        with_attempt_gate(|| vault_unlock_stored(&app, answer.password.to_string()))
+    })
+    .await
+    .map_err(|err| format!("Vault task failed: {err}"))?
+}
+
+/// Unlock with the master password plus a one-time recovery code when the
+/// enrolled security key is lost. The password still has to be correct.
+fn vault_unlock_recovery_blocking(
+    password: String,
+    recovery_code: String,
+    meta: VaultMeta,
+    encrypted_data: String,
+) -> Result<VaultUnlockResult, String> {
+    validate_password(&password)?;
+    validate_ciphertext(&encrypted_data)?;
+    validate_meta(&meta)?;
+    let password = Zeroizing::new(password);
+    let recovery_code = Zeroizing::new(recovery_code);
+
+    let password_key = derive_session_key(&password, &meta)?;
+    if !password_matches(&password_key, &meta) {
+        return Err(INCORRECT_PASSWORD.to_string());
+    }
+    let recovery = meta
+        .recovery
+        .as_ref()
+        .ok_or_else(|| "This vault has no recovery code.".to_string())?;
+    let salt = decode_meta_key(&recovery.salt)?;
+    let recovery_key = recovery_kek(&recovery_code, &salt)?;
+    let data_key = unwrap_key(&recovery_key, &recovery.wrapped_key)?;
+
+    let plaintext = decrypt_bytes(&data_key, &encrypted_data)?;
+    let data = Zeroizing::new(
+        String::from_utf8(plaintext)
+            .map_err(|_| "Vault payload is not valid UTF-8.".to_string())?,
+    );
+    let (normalized, accounts) = normalize_vault_json(data.as_str())?;
+
+    *SESSION
+        .lock()
+        .map_err(|_| "Vault state is unavailable.".to_string())? = Some(VaultSession {
+        key: data_key,
+        meta: meta.clone(),
+        accounts: Zeroizing::new(normalized.to_string()),
+    });
+
+    Ok(VaultUnlockResult {
+        meta,
+        encrypted_data,
+        accounts: account_summaries(&accounts),
+    })
+}
+
+#[tauri::command]
+async fn vault_unlock_recovery_native(
+    app: AppHandle,
+    recovery_code: String,
+) -> Result<VaultUnlockResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Validate the code before spending an Argon2 derivation on it.
+        parse_recovery_code(&recovery_code)?;
         let answer = prompt_native_password(
             &app,
             "confirm",
-            "Unlock Steem Vault",
-            "Enter your master password to unlock the wallet.",
+            "Recover with code",
+            "Enter your master password. Your recovery code is used after it is verified.",
         )?;
-        with_attempt_gate(|| vault_unlock_stored(&app, answer.password.to_string()))
+        with_attempt_gate(|| {
+            let stored = read_stored_vault(&app)?
+                .ok_or_else(|| "No vault is configured on this device.".to_string())?;
+            // Refuse a vault file that does not belong to this device, exactly
+            // like the password-only unlock path.
+            let fingerprint = vault_fingerprint(&stored.meta, &stored.encrypted_data)?;
+            if let Some(existing) = read_vault_identity(&app)? {
+                if existing != fingerprint {
+                    return Err(
+                        "This vault does not match the vault stored on this device.".to_string(),
+                    );
+                }
+            }
+            let path = lockout_path(&app)?;
+            ensure_not_locked(&path)?;
+            match vault_unlock_recovery_blocking(
+                answer.password.to_string(),
+                recovery_code,
+                stored.meta,
+                stored.encrypted_data,
+            ) {
+                Ok(result) => {
+                    let fingerprint =
+                        vault_fingerprint(&result.meta, &result.encrypted_data)?;
+                    write_vault_identity(&app, &fingerprint)?;
+                    clear_failures(&path);
+                    Ok(result)
+                }
+                Err(err) => {
+                    if err == INCORRECT_PASSWORD {
+                        let state = record_failure(&path);
+                        Err(attempt_message(err, &state))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        })
     })
     .await
     .map_err(|err| format!("Vault task failed: {err}"))?
@@ -1074,6 +1544,285 @@ async fn vault_change_password_native(app: AppHandle) -> Result<VaultInitResult,
     .map_err(|err| format!("Vault task failed: {err}"))?
 }
 
+fn persist_vault_meta(
+    app: &AppHandle,
+    meta: &VaultMeta,
+    encrypted_data: &str,
+) -> Result<(), String> {
+    write_stored_vault(app, meta, encrypted_data)?;
+    let fingerprint = vault_fingerprint(meta, encrypted_data)?;
+    write_vault_identity(app, &fingerprint)
+}
+
+struct SecuritySession {
+    meta: VaultMeta,
+    data_key: Zeroizing<[u8; KEY_BYTES]>,
+    accounts: Zeroizing<String>,
+}
+
+fn current_security_session() -> Result<SecuritySession, String> {
+    let guard = SESSION
+        .lock()
+        .map_err(|_| "Vault state is unavailable.".to_string())?;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "Vault is locked.".to_string())?;
+    if session.meta.version != VAULT_VERSION {
+        return Err("Unlock the vault once to upgrade its format first.".to_string());
+    }
+    Ok(SecuritySession {
+        meta: session.meta.clone(),
+        data_key: Zeroizing::new(session.key),
+        accounts: Zeroizing::new(session.accounts.to_string()),
+    })
+}
+
+fn install_security_session(
+    meta: &VaultMeta,
+    data_key: &[u8; KEY_BYTES],
+    accounts: &str,
+) -> Result<(), String> {
+    *SESSION
+        .lock()
+        .map_err(|_| "Vault state is unavailable.".to_string())? = Some(VaultSession {
+        key: *data_key,
+        meta: meta.clone(),
+        accounts: Zeroizing::new(accounts.to_string()),
+    });
+    Ok(())
+}
+
+fn verify_session_password(
+    password_key: &[u8; KEY_BYTES],
+    meta: &VaultMeta,
+) -> Result<(), String> {
+    if password_matches(password_key, meta) {
+        Ok(())
+    } else {
+        Err(INCORRECT_PASSWORD.to_string())
+    }
+}
+
+fn hardware_enable_inner(
+    app: &AppHandle,
+    password: String,
+) -> Result<HardwareEnableResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    if session.meta.hardware.is_some() {
+        return Err("A security key is already enrolled. Rotate it instead.".to_string());
+    }
+
+    let enrolled = hardware::enroll()?;
+    let combined = combine_hardware(&password_key, &enrolled.hmac_output);
+    let wrapped_key = wrap_key(&combined, &session.data_key)?;
+    let recovery_code = generate_recovery_code();
+    let recovery = new_recovery(&recovery_code, &session.data_key)?;
+
+    let mut meta = session.meta;
+    meta.version = VAULT_VERSION;
+    meta.factor = Some(FACTOR_HARDWARE.to_string());
+    meta.wrapped_key = Some(wrapped_key);
+    meta.hardware = Some(HardwareFactor {
+        label: enrolled.label.clone(),
+        credential_id: hardware::credential_id_to_b64(&enrolled.credential_id),
+        salt: hardware::salt_to_b64(&enrolled.hmac_salt),
+        enrolled_at: now_ms().to_string(),
+    });
+    meta.recovery = Some(recovery);
+
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(HardwareEnableResult {
+        meta,
+        encrypted_data,
+        recovery_code: format_recovery_code(&recovery_code),
+        label: enrolled.label,
+    })
+}
+
+fn hardware_disable_inner(app: &AppHandle, password: String) -> Result<VaultInitResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    let wrapped_key = wrap_key(&password_key, &session.data_key)?;
+    let mut meta = session.meta;
+    meta.factor = Some(FACTOR_PASSWORD.to_string());
+    meta.wrapped_key = Some(wrapped_key);
+    meta.hardware = None;
+    meta.recovery = None;
+
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(VaultInitResult {
+        meta,
+        encrypted_data,
+    })
+}
+
+fn hardware_rotate_inner(
+    app: &AppHandle,
+    password: String,
+) -> Result<HardwareEnableResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    if session.meta.factor.as_deref() != Some(FACTOR_HARDWARE) {
+        return Err("No security key is enrolled for this vault.".to_string());
+    }
+
+    let enrolled = hardware::enroll()?;
+    let combined = combine_hardware(&password_key, &enrolled.hmac_output);
+    let wrapped_key = wrap_key(&combined, &session.data_key)?;
+
+    let mut meta = session.meta;
+    meta.wrapped_key = Some(wrapped_key);
+    meta.hardware = Some(HardwareFactor {
+        label: enrolled.label.clone(),
+        credential_id: hardware::credential_id_to_b64(&enrolled.credential_id),
+        salt: hardware::salt_to_b64(&enrolled.hmac_salt),
+        enrolled_at: now_ms().to_string(),
+    });
+
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(HardwareEnableResult {
+        meta,
+        encrypted_data,
+        recovery_code: String::new(),
+        label: enrolled.label,
+    })
+}
+
+fn recovery_regenerate_inner(
+    app: &AppHandle,
+    password: String,
+) -> Result<RecoveryCodeResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    let recovery_code = generate_recovery_code();
+    let recovery = new_recovery(&recovery_code, &session.data_key)?;
+
+    let mut meta = session.meta;
+    meta.recovery = Some(recovery);
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(RecoveryCodeResult {
+        meta,
+        encrypted_data,
+        recovery_code: format_recovery_code(&recovery_code),
+    })
+}
+
+fn prompt_password_for_security(
+    app: &AppHandle,
+    title: &str,
+    message: &str,
+) -> Result<Zeroizing<String>, String> {
+    let answer = prompt_native_password(app, "confirm", title, message)?;
+    Ok(Zeroizing::new(answer.password.to_string()))
+}
+
+#[tauri::command]
+async fn hardware_enable_native(app: AppHandle) -> Result<HardwareEnableResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let password = prompt_password_for_security(
+            &app,
+            "Enable security key",
+            "Enter your master password, then touch your USB security key when it blinks.",
+        )?;
+        with_attempt_gate(|| hardware_enable_inner(&app, password.to_string()))
+    })
+    .await
+    .map_err(|error| format!("Security key task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn hardware_disable_native(app: AppHandle) -> Result<VaultInitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let password = prompt_password_for_security(
+            &app,
+            "Remove security key",
+            "Enter your master password to remove the security-key requirement from this vault.",
+        )?;
+        with_attempt_gate(|| hardware_disable_inner(&app, password.to_string()))
+    })
+    .await
+    .map_err(|error| format!("Security key task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn hardware_rotate_native(app: AppHandle) -> Result<HardwareEnableResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let password = prompt_password_for_security(
+            &app,
+            "Replace security key",
+            "Enter your master password, then touch the replacement security key when it blinks.",
+        )?;
+        with_attempt_gate(|| hardware_rotate_inner(&app, password.to_string()))
+    })
+    .await
+    .map_err(|error| format!("Security key task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn recovery_regenerate_native(app: AppHandle) -> Result<RecoveryCodeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let password = prompt_password_for_security(
+            &app,
+            "New recovery code",
+            "Enter your master password to generate a replacement recovery code. The old code stops working.",
+        )?;
+        with_attempt_gate(|| recovery_regenerate_inner(&app, password.to_string()))
+    })
+    .await
+    .map_err(|error| format!("Recovery task failed: {error}"))?
+}
+
+#[tauri::command]
+fn vault_security_status(app: AppHandle) -> Result<SecurityStatus, String> {
+    let meta = {
+        let guard = SESSION
+            .lock()
+            .map_err(|_| "Vault state is unavailable.".to_string())?;
+        match guard.as_ref() {
+            Some(session) => session.meta.clone(),
+            None => read_stored_vault(&app)?
+                .map(|stored| stored.meta)
+                .ok_or_else(|| "No vault is configured on this device.".to_string())?,
+        }
+    };
+    validate_meta(&meta)?;
+    Ok(SecurityStatus {
+        platform_supported: hardware::platform_supported(),
+        factor: meta
+            .factor
+            .clone()
+            .unwrap_or_else(|| FACTOR_PASSWORD.to_string()),
+        hardware: meta.hardware,
+        has_recovery: meta.recovery.is_some(),
+    })
+}
+
+
 fn parse_backup_payload(raw: &str) -> Result<(VaultMeta, String), String> {
     let parsed: Value = serde_json::from_str(raw)
         .map_err(|_| "The selected file is not a valid Steem Vault backup.".to_string())?;
@@ -1106,12 +1855,14 @@ async fn vault_restore_backup_native(
     tauri::async_runtime::spawn_blocking(move || {
         let backup = Zeroizing::new(backup);
         let (meta, encrypted_data) = parse_backup_payload(backup.as_str())?;
-        let answer = prompt_native_password(
-            &app,
-            "confirm",
-            "Restore encrypted backup",
-            "Enter the master password that protects this backup.",
-        )?;
+        let message = if meta.version == VAULT_VERSION
+            && meta.factor.as_deref() == Some(FACTOR_HARDWARE)
+        {
+            "Enter the master password that protects this backup, then touch its security key when it blinks."
+        } else {
+            "Enter the master password that protects this backup."
+        };
+        let answer = prompt_native_password(&app, "confirm", "Restore encrypted backup", message)?;
         with_attempt_gate(|| {
             let path = lockout_path(&app)?;
             ensure_not_locked(&path)?;
@@ -2110,7 +2861,7 @@ fn verify_active_password(password: &str) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| "Vault is locked.".to_string())?;
     let derived = derive_session_key(password, &session.meta)?;
-    if derived.as_slice().ct_eq(session.key.as_slice()).unwrap_u8() == 1 {
+    if password_matches(&derived, &session.meta) {
         Ok(())
     } else {
         Err("Master password is incorrect.".to_string())
@@ -3630,9 +4381,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             vault_init_native,
             vault_unlock_native,
+            vault_unlock_recovery_native,
             vault_restore_backup_native,
             vault_verify_native,
             vault_change_password_native,
+            vault_security_status,
+            hardware_enable_native,
+            hardware_disable_native,
+            hardware_rotate_native,
+            recovery_regenerate_native,
             vault_list_accounts,
             vault_import_account_file,
             vault_import_keychain_file,
@@ -3727,7 +4484,8 @@ mod tests {
     fn meta_validation_rejects_unsafe_parameters() {
         let salt = [1u8; SALT_BYTES];
         let verifier = encrypt_bytes(&[5u8; KEY_BYTES], VERIFIER_PLAINTEXT).expect("verifier");
-        let mut meta = new_meta(&salt, verifier, String::new());
+        let wrapped = wrap_key(&[5u8; KEY_BYTES], &[9u8; KEY_BYTES]).expect("wrapped key");
+        let mut meta = new_meta(&salt, verifier, wrapped, String::new());
         assert!(validate_meta(&meta).is_ok());
 
         meta.memory_kib = 1;
@@ -3746,13 +4504,13 @@ mod tests {
         assert!(validate_meta(&meta).is_err(), "short salt must fail");
 
         meta.salt = STANDARD.encode([1u8; SALT_BYTES]);
-        meta.verifier = "short".to_string();
+        meta.verifier = Some("short".to_string());
         assert!(
             validate_meta(&meta).is_err(),
             "truncated verifier must fail"
         );
 
-        meta.verifier = STANDARD.encode([0u8; 512]);
+        meta.verifier = Some(STANDARD.encode([0u8; 512]));
         assert!(
             validate_meta(&meta).is_err(),
             "oversized verifier must fail"
@@ -3764,11 +4522,13 @@ mod tests {
         let meta = new_meta(
             &[1u8; SALT_BYTES],
             "verifier".to_string(),
+            "wrapped".to_string(),
             "2026-01-01T00:00:00Z".to_string(),
         );
         let json = serde_json::to_value(&meta).expect("serialize meta");
         assert!(json.get("memoryKib").is_some(), "JS reads memoryKib");
         assert!(json.get("createdAt").is_some(), "JS reads createdAt");
+        assert!(json.get("wrappedKey").is_some(), "JS reads wrappedKey");
         assert!(json.get("memory_kib").is_none(), "snake_case must not leak");
 
         let state = lockout_state(LockoutFile {
@@ -3798,10 +4558,10 @@ mod tests {
             created.encrypted_data.clone(),
         )
         .expect("correct password must unlock");
-        assert_eq!(opened.len(), 1);
-        assert_eq!(opened[0].username, "alice");
-        assert!(opened[0].active);
-        assert!(!opened[0].owner);
+        assert_eq!(opened.accounts.len(), 1);
+        assert_eq!(opened.accounts[0].username, "alice");
+        assert!(opened.accounts[0].active);
+        assert!(!opened.accounts[0].owner);
 
         assert!(
             vault_unlock_blocking(
@@ -3813,6 +4573,188 @@ mod tests {
             "wrong password must fail"
         );
 
+        let _ = vault_lock();
+    }
+
+    #[test]
+    fn v3_vault_is_migrated_to_envelope_format() {
+        let _guard = session_test_guard();
+        let password = "Correct-Horse-Battery-Staple-42!";
+        let salt = [8u8; SALT_BYTES];
+        let password_key =
+            derive_key(password, &salt, 19_456, 2, 1).expect("legacy password key");
+        let verifier = encrypt_bytes(&password_key, VERIFIER_PLAINTEXT).expect("verifier");
+        let payload = r#"{"version":3,"accounts":{"alice":{"posting":"5K..."}}}"#;
+        let encrypted_data = encrypt_bytes(&password_key, payload.as_bytes()).expect("seal");
+        let meta = VaultMeta {
+            version: VAULT_VERSION_LEGACY,
+            kdf: KDF_ARGON2ID.to_string(),
+            salt: STANDARD.encode(salt),
+            memory_kib: 19_456,
+            iterations: 2,
+            parallelism: 1,
+            verifier: Some(verifier),
+            wrapped_key: None,
+            factor: None,
+            hardware: None,
+            recovery: None,
+            created_at: String::new(),
+        };
+
+        let unlocked =
+            vault_unlock_blocking(password.to_string(), meta, encrypted_data).expect("migrate");
+        assert_eq!(unlocked.meta.version, VAULT_VERSION);
+        assert_eq!(unlocked.meta.factor.as_deref(), Some(FACTOR_PASSWORD));
+        assert!(unlocked.meta.wrapped_key.is_some());
+        assert_eq!(unlocked.accounts.len(), 1);
+
+        // The migrated vault must unlock again with the same password.
+        let reopened = vault_unlock_blocking(
+            password.to_string(),
+            unlocked.meta,
+            unlocked.encrypted_data,
+        )
+        .expect("migrated vault unlocks");
+        assert_eq!(reopened.accounts[0].username, "alice");
+        let _ = vault_lock();
+    }
+
+    #[test]
+    fn hardware_and_recovery_wraps_require_each_secret() {
+        let password_key = [11u8; KEY_BYTES];
+        let hmac_output = [22u8; KEY_BYTES];
+        let wrong_output = [23u8; KEY_BYTES];
+        let data_key = [33u8; KEY_BYTES];
+
+        let combined = combine_hardware(&password_key, &hmac_output);
+        let wrong_combined = combine_hardware(&password_key, &wrong_output);
+        assert_ne!(combined, wrong_combined, "key output must change the wrapping key");
+        let wrapped = wrap_key(&combined, &data_key).expect("wrap");
+        assert_eq!(unwrap_key(&combined, &wrapped).expect("unwrap"), data_key);
+        assert!(unwrap_key(&wrong_combined, &wrapped).is_err());
+
+        let code = generate_recovery_code();
+        assert_eq!(parse_recovery_code(&code).expect("parse").len(), RECOVERY_CODE_BYTES);
+        let formatted = format_recovery_code(&code);
+        assert_eq!(
+            parse_recovery_code(&formatted).expect("parse formatted").len(),
+            RECOVERY_CODE_BYTES
+        );
+        let salt = [44u8; KEY_BYTES];
+        let recovery = recovery_kek(&code, &salt).expect("recovery key");
+        let recovery_wrapped = wrap_key(&recovery, &data_key).expect("wrap recovery");
+        assert_eq!(
+            unwrap_key(&recovery, &recovery_wrapped).expect("unwrap recovery"),
+            data_key
+        );
+        let other = recovery_kek(&"00".repeat(RECOVERY_CODE_BYTES), &salt).expect("other key");
+        assert!(unwrap_key(&other, &recovery_wrapped).is_err());
+    }
+
+    #[test]
+    fn hardware_meta_requires_a_valid_enrolled_key() {
+        let password_key = [55u8; KEY_BYTES];
+        let data_key = [66u8; KEY_BYTES];
+        let combined = combine_hardware(&password_key, &[77u8; KEY_BYTES]);
+        let wrapped = wrap_key(&combined, &data_key).expect("wrap");
+        let verifier = encrypt_bytes(&password_key, VERIFIER_PLAINTEXT).expect("verifier");
+
+        let mut meta = new_meta(
+            &[1u8; SALT_BYTES],
+            verifier,
+            wrapped,
+            "2026-01-01T00:00:00Z".to_string(),
+        );
+        meta.factor = Some(FACTOR_HARDWARE.to_string());
+        assert!(
+            validate_meta(&meta).is_err(),
+            "hardware factor without a key record must fail"
+        );
+
+        meta.hardware = Some(HardwareFactor {
+            label: "Test Key".to_string(),
+            credential_id: STANDARD.encode([9u8; 96]),
+            salt: STANDARD.encode([3u8; 32]),
+            enrolled_at: "2026-01-01T00:00:00Z".to_string(),
+        });
+        assert!(validate_meta(&meta).is_ok(), "valid key record must pass");
+
+        meta.factor = Some("smartcard".to_string());
+        assert!(validate_meta(&meta).is_err(), "unknown factor must fail");
+
+        meta.factor = Some(FACTOR_HARDWARE.to_string());
+        meta.hardware.as_mut().expect("key").salt = STANDARD.encode([3u8; 31]);
+        assert!(validate_meta(&meta).is_err(), "short hmac salt must fail");
+    }
+
+    #[test]
+    fn hardware_factor_needs_password_and_key_output() {
+        let password_key = [12u8; KEY_BYTES];
+        let data_key = [34u8; KEY_BYTES];
+        let combined = combine_hardware(&password_key, &[56u8; KEY_BYTES]);
+        let wrapped = wrap_key(&combined, &data_key).expect("wrap");
+        let mut meta = new_meta(
+            &[1u8; SALT_BYTES],
+            encrypt_bytes(&password_key, VERIFIER_PLAINTEXT).expect("verifier"),
+            wrapped,
+            String::new(),
+        );
+        meta.factor = Some(FACTOR_HARDWARE.to_string());
+        meta.hardware = Some(HardwareFactor {
+            label: "Test Key".to_string(),
+            credential_id: STANDARD.encode([9u8; 96]),
+            salt: STANDARD.encode([3u8; 32]),
+            enrolled_at: String::new(),
+        });
+
+        // Without the physical key's output there is nothing to unwrap with.
+        assert!(resolve_data_key(&password_key, &meta, None).is_err());
+        let wrong = Some([57u8; KEY_BYTES]);
+        assert!(
+            resolve_data_key(&password_key, &meta, wrong).is_err(),
+            "the wrong key output must not unwrap the data key"
+        );
+        let good = Some([56u8; KEY_BYTES]);
+        assert_eq!(
+            resolve_data_key(&password_key, &meta, good).expect("unwrap with both factors"),
+            data_key
+        );
+
+        // Full envelope round trip. The verifier still gates the password, the
+        // wrapped key needs both factors, and recovery unwraps the same data key.
+        let _guard = session_test_guard();
+        let payload = r#"{"version":4,"accounts":{"alice":{"posting":"5K..."}}}"#;
+        let sealed = encrypt_bytes(&data_key, payload.as_bytes()).expect("seal");
+        let unlocked = unlock_with_key(
+            &password_key,
+            meta.clone(),
+            sealed.clone(),
+            Some([56u8; KEY_BYTES]),
+        )
+        .expect("unlock with both factors");
+        assert_eq!(unlocked.accounts[0].username, "alice");
+        assert_eq!(unlocked.encrypted_data, sealed, "v4 ciphertext is not rewritten");
+        assert!(unlock_with_key(&password_key, meta.clone(), sealed.clone(), None).is_err());
+        assert!(
+            unlock_with_key(
+                &password_key,
+                meta.clone(),
+                sealed.clone(),
+                Some([57u8; KEY_BYTES])
+            )
+            .is_err(),
+            "a different physical key must not open the vault"
+        );
+
+        let code = generate_recovery_code();
+        meta.recovery = Some(new_recovery(&code, &data_key).expect("recovery record"));
+        let recovery = meta.recovery.as_ref().expect("recovery");
+        let recovery_salt = decode_meta_key(&recovery.salt).expect("recovery salt");
+        let recovery_key = recovery_kek(&code, &recovery_salt).expect("recovery key");
+        assert_eq!(
+            unwrap_key(&recovery_key, &recovery.wrapped_key).expect("unwrap recovery"),
+            data_key
+        );
         let _ = vault_lock();
     }
 
@@ -3881,12 +4823,13 @@ mod tests {
             r#"{{"version":3,"accounts":{{"alice":{{"active":"{WIF}","memo":"{WIF}"}}}},"updatedAt":""}}"#
         );
         let created = vault_init_blocking(password.to_string(), payload).expect("vault init");
-        let summaries = vault_unlock_blocking(
+        let unlocked = vault_unlock_blocking(
             password.to_string(),
             created.meta.clone(),
             created.encrypted_data.clone(),
         )
         .expect("unlock");
+        let summaries = unlocked.accounts;
         assert_eq!(summaries.len(), 1);
         assert!(summaries[0].active);
         assert!(summaries[0].memo);
