@@ -1,0 +1,3 @@
+[submodule "steem-rs"]
+	path = steem-rs
+	url = https://github.com/faisalamin9696/steem-rs.git

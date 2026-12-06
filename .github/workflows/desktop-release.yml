@@ -1,0 +1,106 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare version tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Create the version tag for a manual run
+        run: |
+          TAG="v$(jq -r .version src-tauri/tauri.conf.json)"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists."
+          else
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
+
+  build:
+    name: ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            platform: windows-latest
+            args: ""
+          - name: Linux
+            platform: ubuntu-22.04
+            args: ""
+          - name: macOS
+            platform: macos-latest
+            args: "--target universal-apple-darwin"
+    steps:
+      - name: Check out the repository and the steem-rs submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add the macOS universal targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build the desktop bundles and attach them to the release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Steem Vault v__VERSION__"
+          releaseBody: |
+            Steem Vault desktop wallet v__VERSION__.
+
+            Downloads:
+            - Windows: the `.msi` installer, or the NSIS `-setup.exe`
+            - macOS: the universal `.dmg` (Apple Silicon and Intel)
+            - Linux: `.AppImage`, `.deb`, or `.rpm`
+
+            These desktop builds are unsigned. Windows SmartScreen and macOS
+            Gatekeeper may show a warning on first launch.
+
+            Android builds are produced and signed separately.
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

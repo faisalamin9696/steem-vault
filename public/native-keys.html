@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Steem Vault</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        background: #0d111c;
+        color: #e7edf8;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: auto;
+        background: radial-gradient(circle at top, #152a52, #0d111c 70%);
+      }
+      main {
+        width: 100%;
+        max-width: 390px;
+        padding: 22px;
+        border: 1px solid rgba(120, 160, 255, 0.25);
+        border-radius: 14px;
+        background: rgba(18, 26, 45, 0.96);
+        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+      }
+      h1 { margin: 0 0 8px; font-size: 1.05rem; }
+      p { margin: 0 0 8px; color: #9fb0cc; font-size: 0.82rem; line-height: 1.5; }
+      label { display: block; margin: 12px 0 6px; font-size: 0.8rem; color: #c9d6ea; }
+      input, textarea {
+        width: 100%;
+        padding: 10px 12px;
+        border: 1px solid #2c3d5e;
+        border-radius: 8px;
+        background: #0b1323;
+        color: #e7edf8;
+        font: inherit;
+      }
+      textarea { min-height: 96px; resize: vertical; line-height: 1.45; }
+      textarea.masked { -webkit-text-security: disc; }
+      input:focus, textarea:focus { outline: 2px solid #3b82f6; border-color: transparent; }
+      .hint { margin-top: 6px; color: #7d8faf; font-size: 0.72rem; line-height: 1.45; }
+      .toggle { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 0.75rem; color: #9fb0cc; }
+      .toggle input { width: auto; }
+      .actions { display: flex; gap: 8px; margin-top: 16px; }
+      button {
+        flex: 1;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid #2c3d5e;
+        background: #16223a;
+        color: #dce7f8;
+        font: inherit;
+        cursor: pointer;
+      }
+      button[type="submit"] { background: #2563eb; border-color: #2563eb; color: white; }
+      button:disabled { opacity: 0.6; cursor: default; }
+      .error { margin-top: 12px; color: #ff8b8b; font-size: 0.8rem; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 id="title">Paste private keys</h1>
+      <p id="message"></p>
+      <form id="form">
+        <label for="account">Steem account name</label>
+        <input id="account" type="text" autocomplete="off" spellcheck="false" required />
+
+        <label for="keys">Private keys (WIF)</label>
+        <textarea id="keys" class="masked" autocomplete="off" spellcheck="false" required></textarea>
+        <div class="hint">
+          One key per line. Posting, active, owner and memo keys are detected
+          automatically; keys that do not belong to this account are rejected.
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="show" />
+          Show keys
+        </label>
+
+        <div id="error" class="error" hidden></div>
+        <div class="actions">
+          <button type="button" id="cancel">Cancel</button>
+          <button type="submit" id="submit">Save keys</button>
+        </div>
+      </form>
+      <p class="hint" style="margin-top: 12px">
+        Clear your clipboard after saving. Steem Vault stores the keys encrypted
+        and never displays them again.
+      </p>
+    </main>
+    <script src="/native-keys.js"></script>
+  </body>
+</html>
