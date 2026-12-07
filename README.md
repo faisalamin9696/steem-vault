@@ -75,8 +75,8 @@ cargo clippy --all-targets -- -D warnings
 Push a version tag, or run **Desktop Release** from the repository's Actions tab:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 Bump `version` in `src-tauri/tauri.conf.json` before tagging so the bundle and release names match. The workflow publishes:

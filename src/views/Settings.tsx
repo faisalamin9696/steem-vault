@@ -32,6 +32,7 @@ import {
   Check,
 } from "lucide-react";
 import { KeyRole } from "../types";
+import { getVersion } from "@tauri-apps/api/app";
 import { vault, VAULT_VERSION } from "../lib/vault";
 import type { SecurityStatus } from "../lib/vault";
 import {
@@ -97,6 +98,14 @@ export const Settings: React.FC<SettingsProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>("security");
   const [selectedKeyAccount, setSelectedKeyAccount] = useState("");
+  // The bundle version comes from tauri.conf.json at build time, so the About
+  // panel cannot drift from the released build.
+  const [appVersion, setAppVersion] = useState("dev");
+  useEffect(() => {
+    getVersion()
+      .then(setAppVersion)
+      .catch(() => setAppVersion("dev"));
+  }, []);
 
   const [isChanging, setIsChanging] = useState(false);
   const [changeError, setChangeError] = useState("");
@@ -1286,7 +1295,7 @@ export const Settings: React.FC<SettingsProps> = ({
           <h3>Steem Vault</h3>
           <p>A private Steem wallet that keeps your keys encrypted on your own device.</p>
           <div className="settings-about-meta">
-            <span className="badge badge-info">Version 0.1.0</span>
+            <span className="badge badge-info">Version {appVersion}</span>
             <span className="settings-about-dev">by SteemPro Team</span>
           </div>
         </div>
@@ -1614,7 +1623,7 @@ export const Settings: React.FC<SettingsProps> = ({
                   About Steem Vault
                 </h3>
                 <span className="about-details-sub">
-                  Version 0.1.0 · SteemPro Team
+                  Version {appVersion} · SteemPro Team
                 </span>
               </div>
               <button
