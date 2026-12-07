@@ -22,11 +22,6 @@ The test account was funded from `@steempro.com` during the run, so every operat
 exercise was broadcast live. Only `claim_reward_balance` and `update_proposal_votes` were skipped,
 because the account has no pending rewards and the chain has no proposals.
 
-| Run | Date | Account | Funder | Reads | Writes |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 2026-12-05 | `@steemarchers.pay` | `@steemarchers` | 24/24 | 17 passed, 2 skipped |
-| 2 | 2026-12-07 | `@steemwrites` | `@steempro.com` | 24/24 | 17 passed, 2 skipped |
-
 ## 2. How to reproduce
 
 ```powershell
@@ -141,7 +136,7 @@ serialization is covered by `transaction::tests::account_update_json_uses_the_re
 | F-09 | Low | Fixed | Display labels now use the active chain's asset symbols via `assetSymbol()` in the dashboard, transfers, power management, witness, multisig, custom-operation, reward and settings panels. Amounts were already correct. |
 | F-10 | Medium | Closed | `api.steempro.com` had no DNS record. It was removed from the built-in list and replaced by `steemd.steemworld.org` and `api.moecki.online`; saved selections fall back to `api.steemit.com`. |
 | F-11 | Low | Open | Fiat estimates and token prices are mainnet-only; on testnet the USD value is meaningless. The testnet banner warns about this. |
-| F-12 | Process | Closed | The test account is auto-funded from the funder key, and every broadcastable write path passed in both runs. `claim_reward_balance` and `update_proposal_votes` remain unexercised only because the account has no rewards and the chain has no proposals. |
+| F-12 | Process | Closed | The test account is auto-funded from the funder key, and every broadcastable write path passed in this run. `claim_reward_balance` and `update_proposal_votes` remain unexercised only because the account has no rewards and the chain has no proposals. |
 
 Note: clearing an already-empty witness proxy reverts on-chain (`account.proxy != o.proxy`). The app
 disables “Clear Proxy Authority” when no proxy is set, so this is not a wallet defect; the write suite
@@ -167,7 +162,7 @@ sets a proxy before clearing it.
 ## 7. Release recommendation
 
 **The testnet pass is complete for every operation this chain can exercise.** The read surface,
-signing path, and all 17 broadcastable write paths are clean in both runs. Remaining items do not
-block a release:
+signing path, and all 17 broadcastable write paths are clean. Remaining items do not block a
+release:
 
 1. Rebuild the signed APK/AAB only after confirming the testnet RPC is absent from the release build.
