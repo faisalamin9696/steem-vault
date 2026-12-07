@@ -34,6 +34,8 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "SteemPro",
+    "copyright": "Copyright 2026 SteemPro",
     "icon": [
       "icons/16x16.png",
       "icons/24x24.png",
