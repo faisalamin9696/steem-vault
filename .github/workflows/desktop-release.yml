@@ -53,12 +53,15 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          # libudev-dev is the pkg-config dependency of hidapi, which the USB
+          # security-key support links against.
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
+            libudev-dev \
             libfuse2
 
       - name: Set up Node.js
