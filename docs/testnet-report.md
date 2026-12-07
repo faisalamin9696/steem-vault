@@ -1,11 +1,12 @@
 # Steem Vault — Testnet Verification Report
 
-Date: 2026-12-05
+Date: 2026-12-07
 Node: `https://testapi.moecki.online`
 Chain id: `18dcf0a285365fc58b71f18b3d3fec954aa0c141c44e4e5cb4cf777b9eab274e`
 Assets: `TESTS` (liquid), `TBD` (debt), `VESTS`
-Build under test: `0.1.0` (debug build; the testnet RPC is compiled out of release builds)
-Test account: `@steemarchers.pay`
+Build under test: `0.1.0` (debug build at `9418423`; the testnet RPC is compiled out of release builds)
+Test account: `@steemwrites`
+Funder: `@steempro.com`
 
 ## 1. Scope
 
@@ -17,9 +18,14 @@ This pass verifies the wallet against a real Steem testnet:
 - public-key prefix handling (`STM` vs `TST`);
 - the operation shapes used by every writable screen, broadcast live.
 
-The test account was funded from `@steemarchers` during the run, so every operation this chain can
+The test account was funded from `@steempro.com` during the run, so every operation this chain can
 exercise was broadcast live. Only `claim_reward_balance` and `update_proposal_votes` were skipped,
 because the account has no pending rewards and the chain has no proposals.
+
+| Run | Date | Account | Funder | Reads | Writes |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 2026-12-05 | `@steemarchers.pay` | `@steemarchers` | 24/24 | 17 passed, 2 skipped |
+| 2 | 2026-12-07 | `@steemwrites` | `@steempro.com` | 24/24 | 17 passed, 2 skipped |
 
 ## 2. How to reproduce
 
@@ -56,32 +62,33 @@ Command: `node scripts/testnet-smoke.mjs` — **24/24 passed**.
 | --- | --- | --- | --- |
 | Chain | `get_version` | PASS | blockchain `0.24.0` |
 | Chain | `database_api.get_version` chain id | PASS | matches pinned id |
-| Dashboard | dynamic global properties | PASS | head block advancing, supply in `TESTS` |
-| Dashboard | vesting ratio | PASS | `2.789670 TESTS / VEST` |
+| Dashboard | dynamic global properties | PASS | head block 588391, supply in `TESTS` |
+| Dashboard | vesting ratio | PASS | `2.790223 TESTS / VEST` |
 | Dashboard | median price | PASS | `0.045 TBD / 1.000 TESTS` |
 | Accounts | `get_accounts` (known + unknown) | PASS | unknown account correctly omitted |
 | Accounts | owner/active/posting/memo parse | PASS | authorities use `TST` prefixes |
 | Accounts | witness state | PASS | `witness_votes`, `proxy` present |
-| History | first page | PASS | ascending indexes |
-| History | wallet op filter | PASS | `transfer`, `transfer_to_vesting`, `account_update` seen |
-| History | limit contract | PASS | wallet clamps to 100 |
-| History | cursor paging | PASS | 3 pages, 24 wallet rows, no duplicates |
+| History | first page | PASS | 8 rows, ascending indexes |
+| History | wallet op filter | PASS | `transfer`, `delegate_vesting_shares`, `account_create`, `transfer_to_vesting` seen |
+| History | limit contract | PASS | node accepted 101; wallet clamps to 100 |
+| History | cursor paging | PASS | 3 pages, 27 wallet rows, no duplicates |
 | Power | outgoing delegations | PASS | 0 on test account |
 | Savings | pending withdrawals | PASS | 0 on test account |
 | Power | withdraw routes | PASS | 0 on test account |
-| Witnesses | top list | PASS | 22 witnesses |
+| Witnesses | top list | PASS | 22 witnesses, top `@init-0` |
 | Witnesses | by account | PASS | `votes_count` absent (see F-08) |
 | Governance | `list_proposals` | PASS | 0 proposals |
 | Governance | `list_proposal_votes` | PASS | 0 votes |
-| Node health | `api.steemit.com` | PASS | 346 ms |
-| Node health | `api.justyy.com` | PASS | 721 ms |
-| Node health | `steemd.steemworld.org` | PASS | 814 ms |
-| Node health | `api.moecki.online` | PASS | 538 ms |
+| Node health | `api.steemit.com` | PASS | 219 ms |
+| Node health | `api.justyy.com` | PASS | 907 ms |
+| Node health | `steemd.steemworld.org` | PASS | 687 ms |
+| Node health | `api.moecki.online` | PASS | 345 ms |
 
 All reads use the same parameter shapes and result parsing as `src/lib/steem.ts`.
 
-The test account was funded with `8.000 TESTS` from `@steemarchers` by the suite itself. All write
-paths that can be exercised on this chain were broadcast and included in a block.
+The test account was funded with `8.000 TESTS` from `@steempro.com` by the suite itself, taking it
+from `1.072 TESTS` to `9.072 TESTS`. All write paths that can be exercised on this chain were
+broadcast and included in a block.
 
 ## 4. Write-path results
 
@@ -90,23 +97,23 @@ Command: `cargo test --test testnet_write_paths -- --ignored --nocapture` — **
 
 | Operation | Live broadcast | Detail |
 | --- | --- | --- |
-| `transfer` (self) | PASS | block 541294 |
-| `transfer_to_vesting` | PASS | block 541295 |
-| `transfer_to_savings` | PASS | block 541297 |
-| `transfer_from_savings` | PASS | block 541298 |
-| `cancel_transfer_from_savings` | PASS | block 541299 |
-| `delegate_vesting_shares` | PASS | block 541300 |
-| `delegate_vesting_shares` (clear) | PASS | block 541301 |
-| `withdraw_vesting` (start) | PASS | block 541302 |
-| `withdraw_vesting` (stop) | PASS | block 541303 |
-| `set_withdraw_vesting_route` (set) | PASS | block 541304 |
-| `set_withdraw_vesting_route` (clear) | PASS | block 541305 |
-| `account_witness_vote` (approve) | PASS | block 541306 |
-| `account_witness_vote` (revoke) | PASS | block 541307 |
-| `account_witness_proxy` (set) | PASS | block 541308 |
-| `account_witness_proxy` (clear) | PASS | block 541309 |
-| `account_update` (memo key) | PASS | accepted; chain `TST` prefix (F-06) |
-| `custom_json` (posting key) | PASS | block 541311 |
+| `transfer` (self) | PASS | block 588408 |
+| `transfer_to_vesting` | PASS | block 588409 |
+| `transfer_to_savings` | PASS | block 588411 |
+| `transfer_from_savings` | PASS | block 588412 |
+| `cancel_transfer_from_savings` | PASS | block 588413 |
+| `delegate_vesting_shares` | PASS | block 588414 |
+| `delegate_vesting_shares` (clear) | PASS | block 588415 |
+| `withdraw_vesting` (start) | PASS | block 588417 |
+| `withdraw_vesting` (stop) | PASS | block 588418 |
+| `set_withdraw_vesting_route` (set) | PASS | block 588419 |
+| `set_withdraw_vesting_route` (clear) | PASS | block 588420 |
+| `account_witness_vote` (approve) | PASS | block 588421 |
+| `account_witness_vote` (revoke) | PASS | block 588422 |
+| `account_witness_proxy` (set) | PASS | block 588423 |
+| `account_witness_proxy` (clear) | PASS | block 588424 |
+| `account_update` (memo key) | PASS | accepted; stored `TST` key accepted as-is |
+| `custom_json` (posting key) | PASS | block 588426 |
 | `claim_reward_balance` | SKIP | account has no pending rewards |
 | `update_proposal_votes` | SKIP | testnet has no proposals |
 
@@ -119,7 +126,7 @@ transaction produces different digests on mainnet and testnet, the testnet signa
 signing key, and it does not recover to that key under the mainnet id. `account_update` prefix
 serialization is covered by `transaction::tests::account_update_json_uses_the_requested_prefix`.
 
-## 5. Defects found and fixed in this pass
+## 5. Defects found and fixed during verification
 
 | ID | Severity | Status | Summary |
 | --- | --- | --- | --- |
@@ -134,7 +141,7 @@ serialization is covered by `transaction::tests::account_update_json_uses_the_re
 | F-09 | Low | Fixed | Display labels now use the active chain's asset symbols via `assetSymbol()` in the dashboard, transfers, power management, witness, multisig, custom-operation, reward and settings panels. Amounts were already correct. |
 | F-10 | Medium | Closed | `api.steempro.com` had no DNS record. It was removed from the built-in list and replaced by `steemd.steemworld.org` and `api.moecki.online`; saved selections fall back to `api.steemit.com`. |
 | F-11 | Low | Open | Fiat estimates and token prices are mainnet-only; on testnet the USD value is meaningless. The testnet banner warns about this. |
-| F-12 | Process | Closed | The test account was funded and every broadcastable write path passed. `claim_reward_balance` and `update_proposal_votes` remain unexercised only because the account has no rewards and the chain has no proposals. |
+| F-12 | Process | Closed | The test account is auto-funded from the funder key, and every broadcastable write path passed in both runs. `claim_reward_balance` and `update_proposal_votes` remain unexercised only because the account has no rewards and the chain has no proposals. |
 
 Note: clearing an already-empty witness proxy reverts on-chain (`account.proxy != o.proxy`). The app
 disables “Clear Proxy Authority” when no proxy is set, so this is not a wallet defect; the write suite
@@ -154,10 +161,13 @@ sets a proxy before clearing it.
 - Public-key prefix, null key and amount symbols switch with the active node.
 - A release build cannot select, reach, or sign for the testnet, and no environment variable or stored
   selection can turn it back on.
+- Verified on the `0.1.0` release binary: `SteemVault.exe` contains `api.steemit.com` and
+  `api.justyy.com` but no `testapi` string, so the testnet URL is absent from the shipped executable.
 
 ## 7. Release recommendation
 
 **The testnet pass is complete for every operation this chain can exercise.** The read surface,
-signing path, and all 17 broadcastable write paths are clean. Remaining items do not block a release:
+signing path, and all 17 broadcastable write paths are clean in both runs. Remaining items do not
+block a release:
 
 1. Rebuild the signed APK/AAB only after confirming the testnet RPC is absent from the release build.

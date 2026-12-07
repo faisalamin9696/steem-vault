@@ -104,9 +104,17 @@ Verify reads with `node scripts/testnet-smoke.mjs`, and live writes with the opt
 $env:STEEMVAULT_TESTNET_ACCOUNT = "myaccount"
 $env:STEEMVAULT_TESTNET_ACTIVE_WIF = "5..."
 $env:STEEMVAULT_TESTNET_POSTING_WIF = "5..."
+# Optional: fund the account with 8 TESTS before the write paths run
+$env:STEEMVAULT_TESTNET_FUNDER = "funderaccount"
+$env:STEEMVAULT_TESTNET_FUNDER_WIF = "5..."
 cd src-tauri
 cargo test --test testnet_write_paths -- --ignored --nocapture
 ```
+
+Local keys live in `keys/testnet-credentials.json`, which is gitignored. The latest run
+(2026-12-07) used `@steemwrites` funded by `@steempro.com`: **24/24** read checks and **17 passed,
+2 skipped, 0 failed** write paths, with `claim_reward_balance` and `update_proposal_votes` skipped
+because the chain has no rewards or proposals to exercise.
 
 See `docs/testnet-report.md` for the current pass/fail matrix.
 
