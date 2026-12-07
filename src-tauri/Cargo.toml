@@ -49,12 +49,20 @@ ctap-hid-fido2 = "3.6"
 jni = "0.21"
 tao = "0.37"
 
-# Native session-lock and suspend notifications. The vault must lock itself
-# when the OS session locks or the machine sleeps, and those transitions are
-# only observable through the platform APIs.
+# Windows Hello (device unlock). The vault signs a fixed challenge with the
+# TPM-backed Hello credential and derives its device secret from the signature.
+# `windows` is already in the tree through tao, so this adds no new download.
+# windows-sys drives the native session-lock and suspend notifications: the
+# vault must lock itself when the OS session locks or the machine sleeps, and
+# those transitions are only observable through the platform APIs.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Security_Credentials",
+  "Storage_Streams",
+] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_System_Com",
   "Win32_System_Power",
   "Win32_System_RemoteDesktop",
   "Win32_UI_WindowsAndMessaging",

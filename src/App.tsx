@@ -341,7 +341,7 @@ function App() {
     applyUnlockedAccounts(names);
     showNotification(
       "success",
-      "Wallet recovered. Enrol a new security key or remove the requirement in Settings.",
+      "Wallet recovered. Set up a new security key or device unlock, or remove the requirement in Settings.",
     );
   };
 

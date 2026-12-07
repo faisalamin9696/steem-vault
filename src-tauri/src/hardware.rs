@@ -12,6 +12,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 /// Relying-party id. It is hashed into the credential and never fetched.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub const RP_ID: &str = "vault.steempro.com";
 
 pub struct EnrolledKey {

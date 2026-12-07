@@ -45,6 +45,16 @@ export interface RecoveryFactor {
   createdAt: string;
 }
 
+/** Windows Hello or Android biometrics. Device-bound, so it cannot travel. */
+export interface PlatformFactor {
+  kind: "windows-hello" | "android-biometric" | string;
+  label: string;
+  /** Android only: the device secret sealed by the Keystore key. */
+  sealedSecret?: string | null;
+  check: string;
+  createdAt: string;
+}
+
 export interface VaultMeta {
   version: number;
   kdf: "argon2id";
@@ -61,17 +71,23 @@ export interface VaultMeta {
   /** v4: base64 data key wrapped by the active factor. */
   wrappedKey?: string;
   /** v4: which secret protects `wrappedKey`. */
-  factor?: "password" | "hardware";
+  factor?: "password" | "hardware" | "platform";
   hardware?: HardwareFactor | null;
+  platform?: PlatformFactor | null;
   recovery?: RecoveryFactor | null;
   createdAt: string;
 }
 
 export interface SecurityStatus {
+  /** A USB FIDO2 security key is usable on this platform. */
   platformSupported: boolean;
-  factor: "password" | "hardware";
+  factor: "password" | "hardware" | "platform";
   hardware: HardwareFactor | null;
   hasRecovery: boolean;
+  /** Windows Hello / Android biometrics are usable on this device. */
+  deviceUnlockSupported: boolean;
+  deviceUnlockLabel: string;
+  deviceUnlock: PlatformFactor | null;
 }
 
 export interface HardwareEnableResult {
@@ -270,8 +286,9 @@ function normalizeMeta(meta: Partial<VaultMeta>): VaultMeta {
   }
 
   let wrappedKey: string | undefined;
-  let factor: "password" | "hardware" | undefined;
+  let factor: "password" | "hardware" | "platform" | undefined;
   let hardware: HardwareFactor | null = null;
+  let platform: PlatformFactor | null = null;
   let recovery: RecoveryFactor | null = null;
 
   if (meta.version === VAULT_VERSION) {
@@ -282,7 +299,11 @@ function normalizeMeta(meta: Partial<VaultMeta>): VaultMeta {
     if (wrappedBytes < 60 || wrappedBytes > 96) {
       throw new Error("The vault's wrapped data key is malformed.");
     }
-    if (meta.factor !== "password" && meta.factor !== "hardware") {
+    if (
+      meta.factor !== "password" &&
+      meta.factor !== "hardware" &&
+      meta.factor !== "platform"
+    ) {
       throw new Error("The vault has an unknown protection factor.");
     }
     wrappedKey = meta.wrappedKey;
@@ -312,6 +333,45 @@ function normalizeMeta(meta: Partial<VaultMeta>): VaultMeta {
     }
     if (factor === "hardware" && !hardware) {
       throw new Error("This vault requires a security key but has no enrolled key.");
+    }
+
+    if (meta.platform) {
+      const candidate = meta.platform as Partial<PlatformFactor>;
+      if (
+        typeof candidate.kind !== "string" ||
+        typeof candidate.check !== "string"
+      ) {
+        throw new Error("The device-unlock record is malformed.");
+      }
+      if (base64ByteLength(candidate.check) !== 32) {
+        throw new Error("The device-unlock record is malformed.");
+      }
+      if (candidate.sealedSecret != null) {
+        if (typeof candidate.sealedSecret !== "string") {
+          throw new Error("The sealed device secret is malformed.");
+        }
+        const sealedBytes = base64ByteLength(candidate.sealedSecret);
+        if (sealedBytes < 60 || sealedBytes > 128) {
+          throw new Error("The sealed device secret is malformed.");
+        }
+      }
+      platform = {
+        kind: candidate.kind,
+        label: typeof candidate.label === "string" ? candidate.label : "",
+        sealedSecret:
+          typeof candidate.sealedSecret === "string"
+            ? candidate.sealedSecret
+            : null,
+        check: candidate.check,
+        createdAt:
+          typeof candidate.createdAt === "string" ? candidate.createdAt : "",
+      };
+    }
+    if (factor === "platform" && !platform) {
+      throw new Error("This vault requires device unlock but has no enrolled device.");
+    }
+    if (factor === "platform" && platform?.kind === "android-biometric" && !platform.sealedSecret) {
+      throw new Error("This vault is missing its sealed device secret.");
     }
 
     if (meta.recovery) {
@@ -351,6 +411,7 @@ function normalizeMeta(meta: Partial<VaultMeta>): VaultMeta {
     wrappedKey,
     factor,
     hardware,
+    platform,
     recovery,
     createdAt:
       typeof meta.createdAt === "string" && meta.createdAt
@@ -673,17 +734,18 @@ class SecureVault {
    * shows a warning before anything is written. The caller must unlock again
    * with the backup's master password.
    */
-  async restoreBackup(raw: string): Promise<void> {
+  async restoreBackup(raw: string, recoveryCode?: string): Promise<void> {
     const payload = parseVaultBackup(raw);
 
     try {
       await invoke<AccountSummary[]>("vault_restore_backup_native", {
         backup: raw,
+        recoveryCode: recoveryCode?.trim() || null,
       });
     } catch (err) {
       throw new Error(
         errorMessage(err) ||
-          "The backup password is incorrect, or the backup file is corrupted.",
+          "The backup could not be opened. Check the master password, the recovery code if it uses one, and the file.",
       );
     }
 
@@ -873,6 +935,42 @@ class SecureVault {
     this.meta = result.meta;
     writeBlob(result.meta, result.encryptedData);
     return result;
+  }
+
+  /**
+   * Set up Windows Hello or Android biometrics as a second factor. The master
+   * password is entered natively and the device asks for confirmation. A
+   * recovery code is always created, because the device factor cannot move to
+   * another device.
+   */
+  async enableDeviceUnlock(): Promise<HardwareEnableResult> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<HardwareEnableResult>("platform_enable_native");
+    this.meta = result.meta;
+    writeBlob(result.meta, result.encryptedData);
+    return result;
+  }
+
+  /** Replace the device key, for example after re-enrolling biometrics. */
+  async rotateDeviceUnlock(): Promise<HardwareEnableResult> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<HardwareEnableResult>("platform_rotate_native");
+    this.meta = result.meta;
+    writeBlob(result.meta, result.encryptedData);
+    return result;
+  }
+
+  /** Stop requiring the device factor. The password-only vault is kept. */
+  async disableDeviceUnlock(): Promise<void> {
+    if (!this.isUnlocked()) {
+      throw new Error("Wallet is locked. Please unlock it again.");
+    }
+    const result = await invoke<RustVaultInitResult>("platform_disable_native");
+    this.applyCreated(result, this.summaries);
   }
 
   /** Current brute-force lockout state, owned by Rust. */

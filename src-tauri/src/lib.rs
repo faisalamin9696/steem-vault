@@ -49,6 +49,7 @@ use steem_rpc::RpcClient;
 
 mod hardware;
 mod os_events;
+mod platform;
 
 /// Current on-disk format: envelope encryption (v4).
 const VAULT_VERSION: u32 = 4;
@@ -57,6 +58,7 @@ const VAULT_VERSION_LEGACY: u32 = 3;
 const KDF_ARGON2ID: &str = "argon2id";
 const FACTOR_PASSWORD: &str = "password";
 const FACTOR_HARDWARE: &str = "hardware";
+const FACTOR_PLATFORM: &str = "platform";
 const RECOVERY_CODE_BYTES: usize = 20;
 
 // 256 MiB memory, 4 passes, 4 lanes. This is deliberately well above the
@@ -171,6 +173,26 @@ pub struct RecoveryFactor {
     pub created_at: String,
 }
 
+/// A device-bound factor: Windows Hello or Android biometrics. Unlike the
+/// security key it cannot travel, so a backup made with it needs the recovery
+/// code to open on another device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformFactor {
+    /// `windows-hello` or `android-biometric`.
+    pub kind: String,
+    pub label: String,
+    /// Android only: the device secret sealed by the Keystore key, encoded as
+    /// base64(alias length, alias, GCM nonce, ciphertext). Windows Hello
+    /// re-derives the secret from the credential instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_secret: Option<String>,
+    /// Base64 keyed hash of the device secret. It distinguishes "the device
+    /// factor changed" from "wrong password" without weakening either.
+    pub check: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultMeta {
@@ -191,11 +213,13 @@ pub struct VaultMeta {
     /// v4: base64 data key wrapped by the active factor's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_key: Option<String>,
-    /// v4: `password` or `hardware`.
+    /// v4: `password`, `hardware` or `platform`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub factor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareFactor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformFactor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryFactor>,
     pub created_at: String,
@@ -227,10 +251,16 @@ struct UnlockedVault {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityStatus {
+    /// A USB FIDO2 security key is usable on this platform.
     pub platform_supported: bool,
     pub factor: String,
     pub hardware: Option<HardwareFactor>,
     pub has_recovery: bool,
+    /// Windows Hello / Android biometrics are usable on this device.
+    pub device_unlock_supported: bool,
+    /// Friendly name for the device factor, e.g. "Windows Hello".
+    pub device_unlock_label: String,
+    pub device_unlock: Option<PlatformFactor>,
 }
 
 #[derive(Debug, Serialize)]
@@ -786,6 +816,23 @@ fn combine_hardware(password_key: &[u8; KEY_BYTES], hmac_output: &[u8; KEY_BYTES
     )
 }
 
+/// The device factor key is HKDF(master-password key, device secret). The
+/// password is still required, so losing the device alone never opens the vault
+/// and losing the password alone never opens it either.
+fn combine_platform(password_key: &[u8; KEY_BYTES], secret: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
+    hkdf_key(password_key, secret, b"steemvault-platform-factor-v1")
+}
+
+/// Keyed hash of the device secret, stored so a changed or reset device factor
+/// produces a clear message instead of a misleading "wrong password".
+fn platform_check(secret: &[u8; KEY_BYTES]) -> String {
+    STANDARD.encode(hkdf_key(
+        secret,
+        b"steemvault-platform-check-salt",
+        b"steemvault-platform-check-v1",
+    ))
+}
+
 fn wrap_key(kek: &[u8; KEY_BYTES], data_key: &[u8; KEY_BYTES]) -> Result<String, String> {
     encrypt_bytes(kek, data_key)
 }
@@ -909,6 +956,28 @@ fn validate_meta(meta: &VaultMeta) -> Result<(), String> {
                     );
                 }
             }
+            Some(FACTOR_PLATFORM) => {
+                let record = meta.platform.as_ref().ok_or_else(|| {
+                    "This vault requires device unlock but has no enrolled device.".to_string()
+                })?;
+                if record.kind != platform::KIND_WINDOWS_HELLO
+                    && record.kind != platform::KIND_ANDROID_BIOMETRIC
+                {
+                    return Err("Vault metadata has an unknown device-unlock kind.".to_string());
+                }
+                let check = STANDARD.decode(&record.check).map_err(|_| {
+                    "Vault metadata has an invalid device-unlock check.".to_string()
+                })?;
+                if check.len() != KEY_BYTES {
+                    return Err("Vault metadata has an invalid device-unlock check.".to_string());
+                }
+                if record.kind == platform::KIND_ANDROID_BIOMETRIC {
+                    let sealed = record.sealed_secret.as_deref().ok_or_else(|| {
+                        "Vault metadata is missing its sealed device secret.".to_string()
+                    })?;
+                    platform::sealed_secret_from_b64(sealed)?;
+                }
+            }
             _ => return Err("Vault metadata has an unknown protection factor.".to_string()),
         }
         if let Some(hw) = &meta.hardware {
@@ -965,6 +1034,40 @@ fn hardware_output(meta: &VaultMeta) -> Result<[u8; KEY_BYTES], String> {
     hardware::assert(&credential_id, &salt)
 }
 
+/// Ask this device (Windows Hello or Android biometrics) for the vault secret.
+/// The check value catches a re-enrolled or reset device factor before the
+/// caller reports a wrong password.
+fn platform_secret(meta: &VaultMeta) -> Result<[u8; KEY_BYTES], String> {
+    let record = meta
+        .platform
+        .as_ref()
+        .ok_or_else(|| "This vault has no device unlock set up.".to_string())?;
+    let secret = platform::secret(record.sealed_secret.as_deref())?;
+    if platform_check(&secret) != record.check {
+        return Err(
+            "The device unlock for this vault no longer matches this device. Use your recovery code, then set device unlock up again."
+                .to_string(),
+        );
+    }
+    Ok(secret)
+}
+
+/// Optional extra secrets a factor contributes: (security key, device).
+type FactorSecrets = (Option<[u8; KEY_BYTES]>, Option<[u8; KEY_BYTES]>);
+
+/// Ask the active factor for whatever extra secret it needs. This is the only
+/// place that prompts for a key touch or a device confirmation.
+fn factor_secrets(meta: &VaultMeta) -> Result<FactorSecrets, String> {
+    if meta.version != VAULT_VERSION {
+        return Ok((None, None));
+    }
+    match meta.factor.as_deref() {
+        Some(FACTOR_HARDWARE) => Ok((Some(hardware_output(meta)?), None)),
+        Some(FACTOR_PLATFORM) => Ok((None, Some(platform_secret(meta)?))),
+        _ => Ok((None, None)),
+    }
+}
+
 fn new_meta(
     salt: &[u8],
     verifier: String,
@@ -982,6 +1085,7 @@ fn new_meta(
         wrapped_key: Some(wrapped_key),
         factor: Some(FACTOR_PASSWORD.to_string()),
         hardware: None,
+        platform: None,
         recovery: None,
         created_at,
     }
@@ -992,6 +1096,7 @@ fn resolve_data_key(
     password_key: &[u8; KEY_BYTES],
     meta: &VaultMeta,
     hardware_output: Option<[u8; KEY_BYTES]>,
+    device_secret: Option<[u8; KEY_BYTES]>,
 ) -> Result<[u8; KEY_BYTES], String> {
     if meta.version == VAULT_VERSION_LEGACY {
         return Ok(*password_key);
@@ -1006,6 +1111,11 @@ fn resolve_data_key(
             let output = hardware_output
                 .ok_or_else(|| "Touch your enrolled security key to unlock.".to_string())?;
             combine_hardware(password_key, &output)
+        }
+        FACTOR_PLATFORM => {
+            let secret = device_secret
+                .ok_or_else(|| "Confirm it is you with your device to unlock.".to_string())?;
+            combine_platform(password_key, &secret)
         }
         _ => return Err("Unsupported vault protection factor.".to_string()),
     };
@@ -1023,9 +1133,10 @@ fn unlock_with_key(
     mut meta: VaultMeta,
     mut encrypted_data: String,
     hardware_output: Option<[u8; KEY_BYTES]>,
+    device_secret: Option<[u8; KEY_BYTES]>,
 ) -> Result<UnlockedVault, String> {
     let legacy = meta.version == VAULT_VERSION_LEGACY;
-    let data_key = resolve_data_key(password_key, &meta, hardware_output)?;
+    let data_key = resolve_data_key(password_key, &meta, hardware_output, device_secret)?;
 
     let plaintext = decrypt_bytes(&data_key, &encrypted_data)?;
     let data = Zeroizing::new(
@@ -1041,6 +1152,7 @@ fn unlock_with_key(
         meta.factor = Some(FACTOR_PASSWORD.to_string());
         meta.wrapped_key = Some(wrapped);
         meta.hardware = None;
+        meta.platform = None;
         meta.recovery = None;
         encrypted_data = encrypt_bytes(&data_key, normalized.as_bytes())?;
     }
@@ -1110,23 +1222,19 @@ fn vault_unlock_blocking(
         return Err(INCORRECT_PASSWORD.to_string());
     }
 
-    let output = if meta.version == VAULT_VERSION
-        && meta.factor.as_deref() == Some(FACTOR_HARDWARE)
-    {
-        Some(hardware_output(&meta)?)
-    } else {
-        None
-    };
-
-    unlock_with_key(&password_key, meta, encrypted_data, output)
+    let (hardware, device) = factor_secrets(&meta)?;
+    unlock_with_key(&password_key, meta, encrypted_data, hardware, device)
 }
 
 /// Decrypt a vault payload without installing it as the active session.
 /// Used to validate an imported backup before it replaces on-disk state.
+/// A backup made with a security key or device unlock on another machine can
+/// still be opened here with its recovery code.
 fn vault_preview_blocking(
     password: String,
     meta: VaultMeta,
     encrypted_data: String,
+    recovery_code: Option<String>,
 ) -> Result<Vec<AccountSummary>, String> {
     validate_password(&password)?;
     validate_ciphertext(&encrypted_data)?;
@@ -1138,14 +1246,23 @@ fn vault_preview_blocking(
         return Err(INCORRECT_PASSWORD.to_string());
     }
 
-    let output = if meta.version == VAULT_VERSION
-        && meta.factor.as_deref() == Some(FACTOR_HARDWARE)
-    {
-        Some(hardware_output(&meta)?)
-    } else {
-        None
+    let data_key = match recovery_code {
+        Some(code) if !code.trim().is_empty() => {
+            let code = Zeroizing::new(code);
+            parse_recovery_code(&code)?;
+            let recovery = meta
+                .recovery
+                .as_ref()
+                .ok_or_else(|| "This backup has no recovery code.".to_string())?;
+            let salt = decode_meta_key(&recovery.salt)?;
+            let recovery_key = recovery_kek(&code, &salt)?;
+            unwrap_key(&recovery_key, &recovery.wrapped_key)?
+        }
+        _ => {
+            let (hardware, device) = factor_secrets(&meta)?;
+            resolve_data_key(&password_key, &meta, hardware, device)?
+        }
     };
-    let data_key = resolve_data_key(&password_key, &meta, output)?;
 
     let plaintext = decrypt_bytes(&data_key, &encrypted_data)?;
     let data = Zeroizing::new(
@@ -1196,12 +1313,13 @@ fn vault_change_password_blocking(
     )?);
     let verifier = encrypt_bytes(&new_key, VERIFIER_PLAINTEXT)?;
 
-    // With a hardware factor the wrapping key also needs the key's HMAC
-    // output, so changing the password asks for a touch.
-    let wrapping_key = if current_meta.factor.as_deref() == Some(FACTOR_HARDWARE) {
-        combine_hardware(&new_key, &hardware_output(&current_meta)?)
-    } else {
-        *new_key
+    // With a hardware or device factor the wrapping key also needs that
+    // factor's secret, so changing the password asks for a touch or a
+    // device confirmation.
+    let wrapping_key = match current_meta.factor.as_deref() {
+        Some(FACTOR_HARDWARE) => combine_hardware(&new_key, &hardware_output(&current_meta)?),
+        Some(FACTOR_PLATFORM) => combine_platform(&new_key, &platform_secret(&current_meta)?),
+        _ => *new_key,
     };
     let wrapped_key = wrap_key(&wrapping_key, &data_key)?;
     let encrypted_data = encrypt_bytes(&data_key, accounts.as_bytes())?;
@@ -1328,30 +1446,49 @@ fn vault_unlock_stored(app: &AppHandle, password: String) -> Result<VaultUnlockR
     }
 }
 
-/// True when the stored vault needs a physical key as well as the password.
-fn stored_vault_needs_key(app: &AppHandle) -> bool {
-    read_stored_vault(app)
-        .ok()
-        .flatten()
-        .map(|stored| {
-            stored.meta.version == VAULT_VERSION
-                && stored.meta.factor.as_deref() == Some(FACTOR_HARDWARE)
-        })
-        .unwrap_or(false)
+/// The stored vault's extra factor, when it needs one. Returns the factor kind
+/// and a friendly name so the unlock prompt can explain what to do next.
+fn stored_vault_factor(app: &AppHandle) -> Option<(String, String)> {
+    let stored = read_stored_vault(app).ok().flatten()?;
+    if stored.meta.version != VAULT_VERSION {
+        return None;
+    }
+    match stored.meta.factor.as_deref() {
+        Some(FACTOR_HARDWARE) => Some((
+            FACTOR_HARDWARE.to_string(),
+            "your security key".to_string(),
+        )),
+        Some(FACTOR_PLATFORM) => {
+            let label = stored
+                .meta
+                .platform
+                .as_ref()
+                .map(|record| record.label.clone())
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or_else(|| "your device".to_string());
+            Some((FACTOR_PLATFORM.to_string(), label))
+        }
+        _ => None,
+    }
 }
 
 /// Unlock the device vault after the master password is entered in the
-/// isolated native window. When a security key is enrolled, the same command
-/// then asks for a touch and combines both factors.
+/// isolated native window. When a security key or device unlock is enrolled,
+/// the same command then asks for that factor and combines both.
 #[tauri::command]
 async fn vault_unlock_native(app: AppHandle) -> Result<VaultUnlockResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let message = if stored_vault_needs_key(&app) {
-            "Enter your master password, then touch your security key when it blinks."
-        } else {
-            "Enter your master password to unlock the wallet."
+        let message = match stored_vault_factor(&app) {
+            Some((kind, _)) if kind == FACTOR_HARDWARE => {
+                "Enter your master password, then touch your security key when it blinks."
+                    .to_string()
+            }
+            Some((_, label)) => {
+                format!("Enter your master password, then confirm it is you with {label}.")
+            }
+            None => "Enter your master password to unlock the wallet.".to_string(),
         };
-        let answer = prompt_native_password(&app, "confirm", "Unlock Steem Vault", message)?;
+        let answer = prompt_native_password(&app, "confirm", "Unlock Steem Vault", &message)?;
         with_attempt_gate(|| vault_unlock_stored(&app, answer.password.to_string()))
     })
     .await
@@ -1615,6 +1752,12 @@ fn hardware_enable_inner(
     if session.meta.hardware.is_some() {
         return Err("A security key is already enrolled. Rotate it instead.".to_string());
     }
+    if session.meta.factor.as_deref() == Some(FACTOR_PLATFORM) {
+        return Err(
+            "This vault already uses device unlock. Remove device unlock before enrolling a security key."
+                .to_string(),
+        );
+    }
 
     let enrolled = hardware::enroll()?;
     let combined = combine_hardware(&password_key, &enrolled.hmac_output);
@@ -1657,6 +1800,7 @@ fn hardware_disable_inner(app: &AppHandle, password: String) -> Result<VaultInit
     meta.factor = Some(FACTOR_PASSWORD.to_string());
     meta.wrapped_key = Some(wrapped_key);
     meta.hardware = None;
+    meta.platform = None;
     meta.recovery = None;
 
     let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
@@ -1732,6 +1876,133 @@ fn recovery_regenerate_inner(
     })
 }
 
+fn platform_enable_inner(
+    app: &AppHandle,
+    password: String,
+) -> Result<HardwareEnableResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    if session.meta.factor.as_deref() == Some(FACTOR_HARDWARE) {
+        return Err(
+            "This vault requires a security key. Remove it before setting up device unlock."
+                .to_string(),
+        );
+    }
+    if session.meta.platform.is_some() {
+        return Err("Device unlock is already set up. Replace it instead.".to_string());
+    }
+    if !platform::available() {
+        return Err(
+            "Device unlock is not available on this device. Set up a screen lock or biometrics first."
+                .to_string(),
+        );
+    }
+
+    let enrolled = platform::enroll()?;
+    let secret = Zeroizing::new(enrolled.secret);
+    let combined = combine_platform(&password_key, &secret);
+    let wrapped_key = wrap_key(&combined, &session.data_key)?;
+    // A device factor cannot move to another device, so a recovery code is not
+    // optional here: without it a reset device would lock the vault forever.
+    let recovery_code = generate_recovery_code();
+    let recovery = new_recovery(&recovery_code, &session.data_key)?;
+
+    let mut meta = session.meta;
+    meta.version = VAULT_VERSION;
+    meta.factor = Some(FACTOR_PLATFORM.to_string());
+    meta.wrapped_key = Some(wrapped_key);
+    meta.hardware = None;
+    meta.platform = Some(PlatformFactor {
+        kind: enrolled.kind.to_string(),
+        label: enrolled.label.clone(),
+        sealed_secret: enrolled.sealed_secret,
+        check: platform_check(&secret),
+        created_at: now_ms().to_string(),
+    });
+    meta.recovery = Some(recovery);
+
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(HardwareEnableResult {
+        meta,
+        encrypted_data,
+        recovery_code: format_recovery_code(&recovery_code),
+        label: enrolled.label,
+    })
+}
+
+fn platform_disable_inner(app: &AppHandle, password: String) -> Result<VaultInitResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    if session.meta.platform.is_none() {
+        return Err("Device unlock is not set up for this vault.".to_string());
+    }
+
+    let wrapped_key = wrap_key(&password_key, &session.data_key)?;
+    let mut meta = session.meta;
+    meta.factor = Some(FACTOR_PASSWORD.to_string());
+    meta.wrapped_key = Some(wrapped_key);
+    meta.platform = None;
+    meta.recovery = None;
+
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(VaultInitResult {
+        meta,
+        encrypted_data,
+    })
+}
+
+fn platform_rotate_inner(
+    app: &AppHandle,
+    password: String,
+) -> Result<HardwareEnableResult, String> {
+    let session = current_security_session()?;
+    let password = Zeroizing::new(password);
+    let password_key = derive_session_key(&password, &session.meta)?;
+    verify_session_password(&password_key, &session.meta)?;
+
+    if session.meta.factor.as_deref() != Some(FACTOR_PLATFORM) {
+        return Err("Device unlock is not set up for this vault.".to_string());
+    }
+
+    let enrolled = platform::enroll()?;
+    let secret = Zeroizing::new(enrolled.secret);
+    let combined = combine_platform(&password_key, &secret);
+    let wrapped_key = wrap_key(&combined, &session.data_key)?;
+
+    let mut meta = session.meta;
+    meta.wrapped_key = Some(wrapped_key);
+    meta.platform = Some(PlatformFactor {
+        kind: enrolled.kind.to_string(),
+        label: enrolled.label.clone(),
+        sealed_secret: enrolled.sealed_secret,
+        check: platform_check(&secret),
+        created_at: now_ms().to_string(),
+    });
+
+    let encrypted_data = encrypt_bytes(&session.data_key, session.accounts.as_bytes())?;
+    install_security_session(&meta, &session.data_key, session.accounts.as_str())?;
+    persist_vault_meta(app, &meta, &encrypted_data)?;
+
+    Ok(HardwareEnableResult {
+        meta,
+        encrypted_data,
+        recovery_code: String::new(),
+        label: enrolled.label,
+    })
+}
+
 fn prompt_password_for_security(
     app: &AppHandle,
     title: &str,
@@ -1798,28 +2069,77 @@ async fn recovery_regenerate_native(app: AppHandle) -> Result<RecoveryCodeResult
 }
 
 #[tauri::command]
-fn vault_security_status(app: AppHandle) -> Result<SecurityStatus, String> {
-    let meta = {
-        let guard = SESSION
-            .lock()
-            .map_err(|_| "Vault state is unavailable.".to_string())?;
-        match guard.as_ref() {
-            Some(session) => session.meta.clone(),
-            None => read_stored_vault(&app)?
-                .map(|stored| stored.meta)
-                .ok_or_else(|| "No vault is configured on this device.".to_string())?,
-        }
-    };
-    validate_meta(&meta)?;
-    Ok(SecurityStatus {
-        platform_supported: hardware::platform_supported(),
-        factor: meta
-            .factor
-            .clone()
-            .unwrap_or_else(|| FACTOR_PASSWORD.to_string()),
-        hardware: meta.hardware,
-        has_recovery: meta.recovery.is_some(),
+async fn platform_enable_native(app: AppHandle) -> Result<HardwareEnableResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = platform::label();
+        let message = format!(
+            "Enter your master password, then confirm it is you with {label}. A recovery code is created so a reset device cannot lock you out."
+        );
+        let password = prompt_password_for_security(&app, "Set up device unlock", &message)?;
+        with_attempt_gate(|| platform_enable_inner(&app, password.to_string()))
     })
+    .await
+    .map_err(|error| format!("Device unlock task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn platform_disable_native(app: AppHandle) -> Result<VaultInitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let password = prompt_password_for_security(
+            &app,
+            "Remove device unlock",
+            "Enter your master password to remove the device-unlock requirement from this vault.",
+        )?;
+        with_attempt_gate(|| platform_disable_inner(&app, password.to_string()))
+    })
+    .await
+    .map_err(|error| format!("Device unlock task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn platform_rotate_native(app: AppHandle) -> Result<HardwareEnableResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = platform::label();
+        let message = format!(
+            "Enter your master password, then confirm it is you with {label} again to replace the device key."
+        );
+        let password = prompt_password_for_security(&app, "Replace device unlock", &message)?;
+        with_attempt_gate(|| platform_rotate_inner(&app, password.to_string()))
+    })
+    .await
+    .map_err(|error| format!("Device unlock task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn vault_security_status(app: AppHandle) -> Result<SecurityStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = {
+            let guard = SESSION
+                .lock()
+                .map_err(|_| "Vault state is unavailable.".to_string())?;
+            match guard.as_ref() {
+                Some(session) => session.meta.clone(),
+                None => read_stored_vault(&app)?
+                    .map(|stored| stored.meta)
+                    .ok_or_else(|| "No vault is configured on this device.".to_string())?,
+            }
+        };
+        validate_meta(&meta)?;
+        Ok(SecurityStatus {
+            platform_supported: hardware::platform_supported(),
+            factor: meta
+                .factor
+                .clone()
+                .unwrap_or_else(|| FACTOR_PASSWORD.to_string()),
+            hardware: meta.hardware,
+            has_recovery: meta.recovery.is_some(),
+            device_unlock_supported: platform::available(),
+            device_unlock_label: platform::label(),
+            device_unlock: meta.platform,
+        })
+    })
+    .await
+    .map_err(|error| format!("Security status task failed: {error}"))?
 }
 
 
@@ -1851,16 +2171,27 @@ fn parse_backup_payload(raw: &str) -> Result<(VaultMeta, String), String> {
 async fn vault_restore_backup_native(
     app: AppHandle,
     backup: String,
+    recovery_code: Option<String>,
 ) -> Result<Vec<AccountSummary>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let backup = Zeroizing::new(backup);
         let (meta, encrypted_data) = parse_backup_payload(backup.as_str())?;
-        let message = if meta.version == VAULT_VERSION
-            && meta.factor.as_deref() == Some(FACTOR_HARDWARE)
-        {
-            "Enter the master password that protects this backup, then touch its security key when it blinks."
+        let using_recovery = recovery_code
+            .as_deref()
+            .map(|code| !code.trim().is_empty())
+            .unwrap_or(false);
+        let message = if using_recovery {
+            "Enter the master password that protects this backup. Its recovery code is used after the password is verified."
         } else {
-            "Enter the master password that protects this backup."
+            match meta.factor.as_deref() {
+                Some(FACTOR_HARDWARE) if meta.version == VAULT_VERSION => {
+                    "Enter the master password that protects this backup, then touch its security key when it blinks."
+                }
+                Some(FACTOR_PLATFORM) if meta.version == VAULT_VERSION => {
+                    "Enter the master password that protects this backup, then confirm it is you on this device."
+                }
+                _ => "Enter the master password that protects this backup.",
+            }
         };
         let answer = prompt_native_password(&app, "confirm", "Restore encrypted backup", message)?;
         with_attempt_gate(|| {
@@ -1871,6 +2202,7 @@ async fn vault_restore_backup_native(
                 answer.password.to_string(),
                 meta.clone(),
                 encrypted_data.clone(),
+                recovery_code,
             ) {
                 Ok(accounts) => accounts,
                 Err(err) => {
@@ -3927,7 +4259,7 @@ pub extern "system" fn Java_com_steempro_vault_NativePasswordPrompt_nativeOnResu
 }
 
 #[cfg(target_os = "android")]
-fn android_string(env: &mut jni::JNIEnv, value: &jni::objects::JString) -> String {
+pub(crate) fn android_string(env: &mut jni::JNIEnv, value: &jni::objects::JString) -> String {
     env.get_string(value).map(String::from).unwrap_or_default()
 }
 
@@ -4389,6 +4721,9 @@ pub fn run() {
             hardware_enable_native,
             hardware_disable_native,
             hardware_rotate_native,
+            platform_enable_native,
+            platform_disable_native,
+            platform_rotate_native,
             recovery_regenerate_native,
             vault_list_accounts,
             vault_import_account_file,
@@ -4597,6 +4932,7 @@ mod tests {
             wrapped_key: None,
             factor: None,
             hardware: None,
+            platform: None,
             recovery: None,
             created_at: String::new(),
         };
@@ -4708,15 +5044,15 @@ mod tests {
         });
 
         // Without the physical key's output there is nothing to unwrap with.
-        assert!(resolve_data_key(&password_key, &meta, None).is_err());
+        assert!(resolve_data_key(&password_key, &meta, None, None).is_err());
         let wrong = Some([57u8; KEY_BYTES]);
         assert!(
-            resolve_data_key(&password_key, &meta, wrong).is_err(),
+            resolve_data_key(&password_key, &meta, wrong, None).is_err(),
             "the wrong key output must not unwrap the data key"
         );
         let good = Some([56u8; KEY_BYTES]);
         assert_eq!(
-            resolve_data_key(&password_key, &meta, good).expect("unwrap with both factors"),
+            resolve_data_key(&password_key, &meta, good, None).expect("unwrap with both factors"),
             data_key
         );
 
@@ -4730,17 +5066,19 @@ mod tests {
             meta.clone(),
             sealed.clone(),
             Some([56u8; KEY_BYTES]),
+            None,
         )
         .expect("unlock with both factors");
         assert_eq!(unlocked.accounts[0].username, "alice");
         assert_eq!(unlocked.encrypted_data, sealed, "v4 ciphertext is not rewritten");
-        assert!(unlock_with_key(&password_key, meta.clone(), sealed.clone(), None).is_err());
+        assert!(unlock_with_key(&password_key, meta.clone(), sealed.clone(), None, None).is_err());
         assert!(
             unlock_with_key(
                 &password_key,
                 meta.clone(),
                 sealed.clone(),
-                Some([57u8; KEY_BYTES])
+                Some([57u8; KEY_BYTES]),
+                None
             )
             .is_err(),
             "a different physical key must not open the vault"
@@ -4755,7 +5093,89 @@ mod tests {
             unwrap_key(&recovery_key, &recovery.wrapped_key).expect("unwrap recovery"),
             data_key
         );
+
+        // Device unlock: the password plus the device secret. Neither alone can
+        // reconstruct the wrapping key, and the check value detects a reset
+        // device factor before anything reports a wrong password.
+        let device_secret = [21u8; KEY_BYTES];
+        let mut device_meta = meta.clone();
+        device_meta.factor = Some(FACTOR_PLATFORM.to_string());
+        device_meta.hardware = None;
+        device_meta.wrapped_key = Some(
+            wrap_key(&combine_platform(&password_key, &device_secret), &data_key)
+                .expect("wrap for device factor"),
+        );
+        device_meta.platform = Some(PlatformFactor {
+            kind: platform::KIND_WINDOWS_HELLO.to_string(),
+            label: "Windows Hello".to_string(),
+            sealed_secret: None,
+            check: platform_check(&device_secret),
+            created_at: String::new(),
+        });
+        assert!(resolve_data_key(&password_key, &device_meta, None, None).is_err());
+        assert!(
+            resolve_data_key(&password_key, &device_meta, None, Some([22u8; KEY_BYTES])).is_err(),
+            "a different device secret must not unwrap the data key"
+        );
+        assert_eq!(
+            resolve_data_key(&password_key, &device_meta, None, Some(device_secret))
+                .expect("unwrap with password and device"),
+            data_key
+        );
+        assert_ne!(platform_check(&device_secret), platform_check(&[22u8; KEY_BYTES]));
         let _ = vault_lock();
+    }
+
+    #[test]
+    fn platform_meta_requires_a_valid_device_record() {
+        let mut meta = new_meta(
+            &[1u8; SALT_BYTES],
+            encrypt_bytes(&[2u8; KEY_BYTES], VERIFIER_PLAINTEXT).expect("verifier"),
+            wrap_key(&[2u8; KEY_BYTES], &[3u8; KEY_BYTES]).expect("wrap"),
+            String::new(),
+        );
+        meta.factor = Some(FACTOR_PLATFORM.to_string());
+
+        // The factor claims device unlock but no record is stored.
+        assert!(validate_meta(&meta).is_err());
+
+        meta.platform = Some(PlatformFactor {
+            kind: "unknown-device".to_string(),
+            label: String::new(),
+            sealed_secret: None,
+            check: STANDARD.encode([0u8; KEY_BYTES]),
+            created_at: String::new(),
+        });
+        assert!(validate_meta(&meta).is_err(), "unknown kind is rejected");
+
+        // Android keeps its secret sealed, so the blob is mandatory.
+        meta.platform = Some(PlatformFactor {
+            kind: platform::KIND_ANDROID_BIOMETRIC.to_string(),
+            label: "Device biometrics".to_string(),
+            sealed_secret: None,
+            check: STANDARD.encode([0u8; KEY_BYTES]),
+            created_at: String::new(),
+        });
+        assert!(validate_meta(&meta).is_err());
+
+        meta.platform = Some(PlatformFactor {
+            kind: platform::KIND_ANDROID_BIOMETRIC.to_string(),
+            label: "Device biometrics".to_string(),
+            sealed_secret: Some(STANDARD.encode([0u8; 8])),
+            check: STANDARD.encode([0u8; KEY_BYTES]),
+            created_at: String::new(),
+        });
+        assert!(validate_meta(&meta).is_err(), "short sealed blob is rejected");
+
+        // Windows Hello re-derives the secret, so it stores no sealed blob.
+        meta.platform = Some(PlatformFactor {
+            kind: platform::KIND_WINDOWS_HELLO.to_string(),
+            label: "Windows Hello".to_string(),
+            sealed_secret: None,
+            check: STANDARD.encode([0u8; KEY_BYTES]),
+            created_at: String::new(),
+        });
+        assert!(validate_meta(&meta).is_ok());
     }
 
     #[test]
@@ -5111,5 +5531,12 @@ mod tests {
                 .expect("recover")
                 .iter()
                 .all(|candidate| candidate.to_string() != public_key));
+    }
+
+    #[test]
+    #[ignore = "probes the host OS for a device authenticator"]
+    fn probe_device_unlock_support() {
+        println!("device unlock supported: {}", platform::available());
+        println!("device unlock label: {}", platform::label());
     }
 }

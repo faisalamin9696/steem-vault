@@ -108,6 +108,7 @@ export const Settings: React.FC<SettingsProps> = ({
   const [showRestore, setShowRestore] = useState(false);
   const [restoreError, setRestoreError] = useState("");
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
+  const [restoreRecovery, setRestoreRecovery] = useState("");
   const [isRestoring, setIsRestoring] = useState(false);
 
   const [showWipe, setShowWipe] = useState(false);
@@ -124,8 +125,9 @@ export const Settings: React.FC<SettingsProps> = ({
   const [recoverySaved, setRecoverySaved] = useState(false);
   const [recoveryCopied, setRecoveryCopied] = useState(false);
   const [confirmRemoveKey, setConfirmRemoveKey] = useState(false);
+  const [confirmRemoveDevice, setConfirmRemoveDevice] = useState(false);
   const [hardwareIntent, setHardwareIntent] = useState<
-    "setup" | "rotate" | "recovery"
+    "setup" | "rotate" | "recovery" | "device-setup" | "device-rotate"
   >("setup");
 
   const refreshSecurity = async () => {
@@ -244,9 +246,10 @@ export const Settings: React.FC<SettingsProps> = ({
         throw new Error("Backup files must be smaller than 5 MB.");
       }
       const text = await file.text();
-      await vault.restoreBackup(text);
+      await vault.restoreBackup(text, restoreRecovery);
       setShowRestore(false);
       setRestoreConfirmed(false);
+      setRestoreRecovery("");
       onNotify(
         "success",
         "Encrypted backup restored. Unlock it with the backup's master password (and its security key or recovery code, if it uses one).",
@@ -398,8 +401,73 @@ export const Settings: React.FC<SettingsProps> = ({
     }
   };
 
+  const handleEnableDevice = async () => {
+    setHardwareBusy(true);
+    setHardwareError("");
+    setRecoveryCode("");
+    setRecoverySaved(false);
+    setRecoveryCopied(false);
+    try {
+      const result = await vault.enableDeviceUnlock();
+      setRecoveryCode(result.recoveryCode);
+      await refreshSecurity();
+      onNotify(
+        "success",
+        `${result.label} is now required to unlock. Save the recovery code shown now.`,
+      );
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
+  const handleRotateDevice = async () => {
+    setHardwareBusy(true);
+    setHardwareError("");
+    try {
+      const result = await vault.rotateDeviceUnlock();
+      await refreshSecurity();
+      setShowHardware(false);
+      onNotify("success", `Device unlock replaced with ${result.label}.`);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
+  const handleDisableDevice = async () => {
+    setHardwareBusy(true);
+    setHardwareError("");
+    try {
+      await vault.disableDeviceUnlock();
+      setRecoveryCode("");
+      setConfirmRemoveDevice(false);
+      setShowHardware(false);
+      await refreshSecurity();
+      onNotify("success", "Device-unlock requirement removed.");
+    } catch (err) {
+      const message = (err as Error).message;
+      if (!/cancel/i.test(message)) {
+        setHardwareError(message);
+      }
+    } finally {
+      setHardwareBusy(false);
+    }
+  };
+
   const hardwareEnabled = Boolean(security?.hardware);
   const hardwareSupported = security?.platformSupported ?? false;
+  const deviceEnabled = Boolean(security?.deviceUnlock);
+  const deviceSupported = security?.deviceUnlockSupported ?? false;
+  const deviceLabel = security?.deviceUnlockLabel || "your device";
 
   const renderSecurity = () => (
     <>
@@ -471,6 +539,7 @@ export const Settings: React.FC<SettingsProps> = ({
               setShowRestore(true);
               setRestoreError("");
               setRestoreConfirmed(false);
+              setRestoreRecovery("");
             }}
           >
             <Upload size={14} />
@@ -493,7 +562,9 @@ export const Settings: React.FC<SettingsProps> = ({
                 window. This page never receives them.
                 {hardwareEnabled
                   ? " You will also touch your security key, because it wraps the vault key."
-                  : ""}
+                  : deviceEnabled
+                    ? ` You will also confirm it is you with ${deviceLabel}, because it wraps the vault key.`
+                    : ""}
               </span>
             </div>
 
@@ -777,25 +848,178 @@ export const Settings: React.FC<SettingsProps> = ({
               )}
             </>
           ) : (
+            <>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={deviceEnabled}
+                  onClick={() => {
+                    setHardwareIntent("setup");
+                    setShowHardware(true);
+                    setHardwareError("");
+                    setRecoveryCode("");
+                    setRecoverySaved(false);
+                  }}
+                >
+                  <Usb size={14} />
+                  Set Up Security Key
+                </button>
+              </div>
+              {deviceEnabled && (
+                <div className="inline-alert info" style={{ marginTop: 14 }}>
+                  <Lock size={14} />
+                  <span>
+                    Remove device unlock first. A vault can require one extra
+                    factor at a time.
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+
+          {hardwareError && !hardwareIntent.startsWith("device") && (
+            <div className="inline-alert danger" style={{ marginTop: 14 }}>
+              <AlertTriangle size={14} />
+              <span>{hardwareError}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="glass-card span-2 hardware-key-card">
+          <div className="settings-card-head">
+            <h3 className="card-title" style={{ marginBottom: 0 }}>
+              <Fingerprint size={18} style={{ color: "var(--primary)" }} />
+              Device Unlock
+            </h3>
+            <span
+              className={`settings-status-pill ${deviceEnabled ? "ok" : "warn"}`}
+            >
+              <span className="settings-status-dot" />
+              {deviceEnabled ? "Enabled" : "Not enabled"}
+            </span>
+          </div>
+
+          <p className="settings-hint">
+            Confirm it is you with {deviceLabel} as a second factor. Unlocking
+            then needs your master password <strong>and</strong> a device
+            confirmation, so a stolen vault file is useless. This factor is tied
+            to this device and cannot move to another one.
+          </p>
+
+          {!deviceSupported ? (
+            <div className="inline-alert warning" style={{ marginTop: 14 }}>
+              <AlertTriangle size={14} />
+              <span>
+                Device unlock needs Windows Hello or Android biometrics. Set up a
+                screen lock or fingerprint first, or use a USB security key on
+                desktop.
+              </span>
+            </div>
+          ) : deviceEnabled ? (
+            <>
+              <div className="hardware-key-summary">
+                <div>
+                  <span>Method</span>
+                  <strong>{security?.deviceUnlock?.label || deviceLabel}</strong>
+                </div>
+                <div>
+                  <span>Recovery code</span>
+                  <strong>{security?.hasRecovery ? "Active" : "Not set"}</strong>
+                </div>
+              </div>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={hardwareBusy}
+                  onClick={() => {
+                    setHardwareIntent("device-rotate");
+                    setConfirmRemoveDevice(false);
+                    setShowHardware(true);
+                    setHardwareError("");
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  Replace Device Key
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={hardwareBusy}
+                  onClick={handleRegenerateRecovery}
+                >
+                  <KeyRound size={14} />
+                  New Recovery Code
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={hardwareBusy}
+                  onClick={() => setConfirmRemoveDevice(true)}
+                >
+                  <Trash2 size={14} />
+                  Remove Requirement
+                </button>
+              </div>
+              {confirmRemoveDevice && (
+                <div className="inline-alert warning" style={{ marginTop: 14 }}>
+                  <AlertTriangle size={14} />
+                  <span>
+                    Remove the device-unlock requirement? The vault will unlock
+                    with the master password only, and the recovery code is
+                    deleted. Your master password is asked once more in the
+                    secure window.
+                  </span>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setConfirmRemoveDevice(false)}
+                      disabled={hardwareBusy}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={handleDisableDevice}
+                      disabled={hardwareBusy}
+                    >
+                      {hardwareBusy ? "Waiting for secure prompt…" : "Remove"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : hardwareEnabled ? (
+            <div className="inline-alert info" style={{ marginTop: 14 }}>
+              <Lock size={14} />
+              <span>
+                Remove the security-key requirement first. A vault can require
+                one extra factor at a time.
+              </span>
+            </div>
+          ) : (
             <div className="settings-actions">
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
                 onClick={() => {
-                  setHardwareIntent("setup");
+                  setHardwareIntent("device-setup");
                   setShowHardware(true);
                   setHardwareError("");
                   setRecoveryCode("");
                   setRecoverySaved(false);
                 }}
               >
-                <Usb size={14} />
-                Set Up Security Key
+                <Fingerprint size={14} />
+                Set Up Device Unlock
               </button>
             </div>
           )}
 
-          {hardwareError && (
+          {hardwareError && hardwareIntent.startsWith("device") && (
             <div className="inline-alert danger" style={{ marginTop: 14 }}>
               <AlertTriangle size={14} />
               <span>{hardwareError}</span>
@@ -1146,7 +1370,9 @@ export const Settings: React.FC<SettingsProps> = ({
               access your keys.
               {hardwareEnabled
                 ? " Because this vault also requires a security key, restoring the backup needs that key or your saved recovery code."
-                : ""}
+                : deviceEnabled
+                  ? ` Because this vault also requires device unlock, restoring the backup needs this device or your saved recovery code.`
+                  : ""}
             </p>
             <form onSubmit={handleExportBackup}>
               <div className="inline-alert info" style={{ marginBottom: 14 }}>
@@ -1196,6 +1422,7 @@ export const Settings: React.FC<SettingsProps> = ({
                   setShowRestore(false);
                   setRestoreError("");
                   setRestoreConfirmed(false);
+                  setRestoreRecovery("");
                 }}
               >
                 ✕
@@ -1207,6 +1434,11 @@ export const Settings: React.FC<SettingsProps> = ({
                 will ask for the master password that was active when the backup
                 was created, and the password is checked before anything is
                 replaced.
+              </p>
+              <p>
+                If the backup was made with a USB security key or device unlock
+                on another machine, enter its recovery code below. The recovery
+                code only helps after the master password is verified.
               </p>
               <p style={{ color: "var(--warning)", fontWeight: 600 }}>
                 This replaces the vault currently stored on this device. Export your
@@ -1243,6 +1475,22 @@ export const Settings: React.FC<SettingsProps> = ({
                 disabled={!restoreConfirmed || isRestoring}
               />
             </div>
+            <div className="form-group">
+              <label htmlFor="restore-recovery">
+                Recovery code <span style={{ color: "var(--text-muted)" }}>(only if the backup needs one)</span>
+              </label>
+              <input
+                id="restore-recovery"
+                type="text"
+                className="form-control form-control-no-icon"
+                placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
+                value={restoreRecovery}
+                onChange={(e) => setRestoreRecovery(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={isRestoring}
+              />
+            </div>
             {isRestoring && (
               <p style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
                 Waiting for the secure password prompt and restoring backup…
@@ -1257,6 +1505,7 @@ export const Settings: React.FC<SettingsProps> = ({
                   setShowRestore(false);
                   setRestoreError("");
                   setRestoreConfirmed(false);
+                  setRestoreRecovery("");
                 }}
               >
                 Cancel
@@ -1543,16 +1792,26 @@ export const Settings: React.FC<SettingsProps> = ({
           <div className="modal-card" style={{ maxWidth: "560px" }}>
             <div className="modal-header">
               <div className="modal-icon">
-                <Usb size={20} />
+                {hardwareIntent.startsWith("device") ? (
+                  <Fingerprint size={20} />
+                ) : hardwareIntent === "recovery" ? (
+                  <KeyRound size={20} />
+                ) : (
+                  <Usb size={20} />
+                )}
               </div>
               <h3 className="modal-title" id="hardware-title">
                 {recoveryCode
                   ? "Save your recovery code"
-                  : hardwareIntent === "rotate"
-                    ? "Replace security key"
-                    : hardwareIntent === "recovery"
-                      ? "New recovery code"
-                      : "Set up security key"}
+                  : hardwareIntent === "device-setup"
+                    ? "Set up device unlock"
+                    : hardwareIntent === "device-rotate"
+                      ? "Replace device key"
+                      : hardwareIntent === "rotate"
+                        ? "Replace security key"
+                        : hardwareIntent === "recovery"
+                          ? "New recovery code"
+                          : "Set up security key"}
               </h3>
               <button
                 type="button"
@@ -1569,8 +1828,9 @@ export const Settings: React.FC<SettingsProps> = ({
               <>
                 <div className="modal-body-text">
                   <p>
-                    This code replaces the security key if it is lost or
-                    damaged. It is shown once and is not stored by the app.
+                    This code opens the vault if the security key or device
+                    unlock is unavailable. It is shown once and is not stored by
+                    the app.
                   </p>
                   <div className="hardware-recovery-code">
                     <code>{recoveryCode}</code>
@@ -1616,7 +1876,29 @@ export const Settings: React.FC<SettingsProps> = ({
             ) : (
               <>
                 <div className="modal-body-text">
-                  {hardwareIntent === "rotate" ? (
+                  {hardwareIntent === "device-rotate" ? (
+                    <p>
+                      Enter your master password and confirm it is you with{" "}
+                      {deviceLabel} again. The previous device key stops working
+                      for this vault. The recovery code stays the same.
+                    </p>
+                  ) : hardwareIntent === "device-setup" ? (
+                    <>
+                      <p>
+                        SteemVault asks {deviceLabel} for a device-bound secret,
+                        then mixes it with your master password. A copied vault
+                        file cannot be opened without both.
+                      </p>
+                      <ul className="hardware-key-requirements">
+                        <li>Your master password, entered in the isolated system window.</li>
+                        <li>One confirmation with {deviceLabel}.</li>
+                        <li>
+                          You will get a one-time recovery code, because this
+                          factor cannot move to another device.
+                        </li>
+                      </ul>
+                    </>
+                  ) : hardwareIntent === "rotate" ? (
                     <p>
                       Connect the new FIDO2 key, then continue. Enter your master
                       password and touch the new key when it blinks. The old key
@@ -1649,13 +1931,17 @@ export const Settings: React.FC<SettingsProps> = ({
                     <div className="inline-alert info">
                       {hardwareIntent === "recovery" ? (
                         <Lock size={14} />
+                      ) : hardwareIntent.startsWith("device") ? (
+                        <Fingerprint size={14} />
                       ) : (
                         <Usb size={14} />
                       )}
                       <span>
                         {hardwareIntent === "recovery"
                           ? "Waiting for the secure password prompt…"
-                          : "Waiting for the security key. Touch it when it blinks."}
+                          : hardwareIntent.startsWith("device")
+                            ? "Waiting for the secure prompt and your device confirmation…"
+                            : "Waiting for the security key. Touch it when it blinks."}
                       </span>
                     </div>
                   )}
@@ -1680,21 +1966,29 @@ export const Settings: React.FC<SettingsProps> = ({
                     type="button"
                     className="btn btn-primary"
                     onClick={
-                      hardwareIntent === "rotate"
-                        ? handleRotateHardware
-                        : hardwareIntent === "recovery"
-                          ? handleRegenerateRecovery
-                          : handleEnableHardware
+                      hardwareIntent === "device-rotate"
+                        ? handleRotateDevice
+                        : hardwareIntent === "device-setup"
+                          ? handleEnableDevice
+                          : hardwareIntent === "rotate"
+                            ? handleRotateHardware
+                            : hardwareIntent === "recovery"
+                              ? handleRegenerateRecovery
+                              : handleEnableHardware
                     }
                     disabled={hardwareBusy}
                   >
                     {hardwareBusy
                       ? "Waiting…"
-                      : hardwareIntent === "rotate"
-                        ? "Replace key"
-                        : hardwareIntent === "recovery"
-                          ? "Generate new code"
-                          : "Enable security key"}
+                      : hardwareIntent === "device-rotate"
+                        ? "Replace device key"
+                        : hardwareIntent === "device-setup"
+                          ? "Enable device unlock"
+                          : hardwareIntent === "rotate"
+                            ? "Replace key"
+                            : hardwareIntent === "recovery"
+                              ? "Generate new code"
+                              : "Enable security key"}
                   </button>
                 </div>
               </>

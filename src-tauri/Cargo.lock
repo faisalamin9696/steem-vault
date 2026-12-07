@@ -3804,6 +3804,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-fs",
+ "windows",
  "windows-sys 0.59.0",
  "zeroize",
 ]

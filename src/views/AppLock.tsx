@@ -106,9 +106,15 @@ export const AppLock: React.FC<AppLockProps> = ({
   const isLockedOut = remainingLockoutMs > 0;
   const attemptsLeft = Math.max(0, lockout.maxAttempts - lockout.failures);
   const vaultInfo = vault.getInfo();
-  const hardwareRequired = storedSecurity
-    ? storedSecurity.factor === "hardware"
-    : vaultInfo.factor === "hardware";
+  const factorRequired = storedSecurity
+    ? storedSecurity.factor
+    : vaultInfo.factor;
+  const hardwareRequired = factorRequired === "hardware";
+  const platformRequired = factorRequired === "platform";
+  const deviceLabel =
+    (storedSecurity?.deviceUnlock?.label ||
+      storedSecurity?.deviceUnlockLabel ||
+      "your device").trim() || "your device";
   const canRecover = storedSecurity
     ? storedSecurity.hasRecovery
     : Boolean(vaultInfo.hasRecovery);
@@ -229,6 +235,12 @@ export const AppLock: React.FC<AppLockProps> = ({
               Security key required · touch it when it blinks
             </div>
           )}
+          {!isSetupMode && platformRequired && (
+            <div className="security-chip" style={{ marginTop: "8px" }}>
+              <Fingerprint size={12} />
+              {deviceLabel} required · confirm it is you
+            </div>
+          )}
         </div>
 
         {!isSetupMode && (
@@ -314,7 +326,7 @@ export const AppLock: React.FC<AppLockProps> = ({
                     setRecoveryError("");
                   }}
                 >
-                  Lost your security key? Use a recovery code
+                  Lost your security key or device? Use a recovery code
                 </button>
               </div>
             ) : (
@@ -322,8 +334,9 @@ export const AppLock: React.FC<AppLockProps> = ({
                 <div className="inline-alert warning" style={{ marginBottom: 12 }}>
                   <ShieldAlert size={14} />
                   <span>
-                    A recovery code only replaces the security key. Your master
-                    password is still required in the secure prompt.
+                    A recovery code only replaces the security key or device
+                    unlock. Your master password is still required in the secure
+                    prompt.
                   </span>
                 </div>
                 <label

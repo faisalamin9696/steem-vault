@@ -7,6 +7,7 @@ A privacy-first Steem wallet for desktop and Android. The UI is React + TypeScri
 - The master password is entered only in a native prompt: an isolated system window on desktop and a native Android `AlertDialog` on mobile. The main wallet WebView never receives it.
 - Vault contents are sealed with AES-256-GCM under a random 32-byte data key. The data key is wrapped by a key derived with Argon2id (256 MiB, 4 passes, 4 lanes) from the master password, and the data key is kept only in a zeroizing Rust session. A hidden password verifier still checks the master password on every unlock.
 - An optional USB FIDO2 security key adds a second factor: the data key is wrapped by HKDF(Argon2id output, the key's CTAP2 `hmac-secret` output). Unlocking then needs the master password **and** a touch on the physical key. A one-time recovery code wraps the same data key for the lost-key case. It is a second high-entropy credential: keep it offline, and the app still asks for the master password when it is used.
+- Windows Hello and Android biometrics can add the same kind of second factor on a single device: the data key is wrapped by HKDF(Argon2id output, a device-bound secret). Unlocking then needs the master password **and** a Windows Hello / biometric confirmation. The device secret never reaches the WebView. A recovery code is created at enrolment because this factor cannot move to another device.
 - There is deliberately no OS-keychain fast unlock. Anyone with access to the device still needs the master password.
 - Sensitive operations require native confirmation. Higher-risk operations require the master password again in the native prompt.
 - Only the built-in Steem nodes are accepted: `api.steemit.com`, `api.justyy.com`, `steemd.steemworld.org`, `api.moecki.online`. The Steem testnet node exists only in debug builds and is stripped from production builds.
@@ -23,6 +24,17 @@ Desktop builds can enrol a USB FIDO2 key from **Settings → Security → Hardwa
 - Only USB HID transport is implemented. NFC keys work through their USB connector; direct PCSC/NFC transport is not claimed.
 - A backup exported from a hardware-protected vault also needs the enrolled key (or the recovery code) to restore.
 - On Linux, install the standard FIDO udev rules (for example the `libu2f-udev` package, which provides `70-u2f.rules`) so the key can be opened without root. Windows and macOS need no extra setup.
+
+## Device unlock
+
+Windows and Android builds can also require the device itself from **Settings → Security → Device Unlock**.
+
+- **Windows Hello.** Enrolment creates a TPM-backed Hello credential and signs a fixed challenge with it. RSA PKCS#1 v1.5 signatures are deterministic, so the signature is stable; HKDF turns it into the device secret. Enrolment signs twice and refuses to continue if the two signatures differ, so a device that cannot produce a stable key can never create a vault it cannot open.
+- **Android biometrics.** Rust generates a random 32-byte secret and seals it with an `AndroidKeyStore` AES-256-GCM key that requires a strong biometric for every use. The sealed copy is stored in the vault metadata; the Keystore key never leaves the TEE. Unlocking shows the system `BiometricPrompt` and returns the secret straight to Rust.
+- Only one extra factor is active at a time. Remove the security key before enabling device unlock, and the reverse.
+- Removing all biometrics invalidates the Android Keystore key. The vault then reports that the device factor changed; unlock with the recovery code and set device unlock up again.
+- The factor is tied to the device. A backup made with it needs the recovery code to restore elsewhere.
+- macOS has no equivalent that works without code signing, and Linux has none, so those builds offer the USB security key instead.
 
 ## Requirements
 
