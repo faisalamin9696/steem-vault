@@ -359,6 +359,22 @@ mod android_biometric {
         call_boolean("isSupported", "(Landroid/app/Activity;)Z")
     }
 
+    pub fn consume_screen_off() -> bool {
+        let Ok((vm, raw)) = vm_and_activity() else {
+            return false;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return false;
+        };
+        let activity = unsafe { jni::objects::JObject::from_raw(raw) };
+        let Ok(class) = load_class(&mut env, &activity) else {
+            return false;
+        };
+        env.call_static_method(class, "consumeScreenOff", "()Z", &[])
+            .and_then(|value| value.z())
+            .unwrap_or(false)
+    }
+
     pub fn label() -> String {
         let Ok((vm, raw)) = vm_and_activity() else {
             return "Device biometrics".to_string();
@@ -492,3 +508,16 @@ use android_biometric as imp;
 use unsupported as imp;
 
 pub use imp::{available, enroll, label, secret};
+
+/// True once if the device screen turned off (the user locked the device)
+/// since the previous call. Android only; always false elsewhere.
+pub fn consume_screen_off() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_biometric::consume_screen_off()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}

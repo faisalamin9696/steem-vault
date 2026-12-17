@@ -12,6 +12,15 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** The wallet runs on a mobile OS, where the OS freezes JS timers once the
+ * app leaves the foreground. */
+export function isMobilePlatform(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  );
+}
+
 /**
  * Subscribe to operating-system lock and suspend signals.
  *

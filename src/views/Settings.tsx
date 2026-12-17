@@ -37,11 +37,13 @@ import { vault, VAULT_VERSION } from "../lib/vault";
 import type { SecurityStatus } from "../lib/vault";
 import {
   AppPreferences,
+  BackgroundLock,
   CurrencyCode,
   DEFAULT_PREFERENCES,
   NumberFormat,
   ThemeMode,
 } from "../utils/preferences";
+import { isMobilePlatform } from "../lib/osLock";
 import { formatFiat, formatNumber } from "../utils/format";
 import { assetSymbol } from "../lib/network";
 
@@ -61,6 +63,14 @@ type SettingsTab = "security" | "appearance" | "preferences" | "about";
 const ROLE_ORDER: KeyRole[] = ["owner", "active", "posting", "memo"];
 
 const AUTO_LOCK_OPTIONS = [1, 2, 5, 10, 15, 30, 60];
+
+const BACKGROUND_LOCK_OPTIONS: { value: BackgroundLock; label: string }[] = [
+  { value: "immediate", label: "Lock immediately" },
+  { value: "1m", label: "Stay unlocked for 1 minute" },
+  { value: "5m", label: "Stay unlocked for 5 minutes" },
+  { value: "15m", label: "Stay unlocked for 15 minutes" },
+  { value: "device", label: "Only when the device locks" },
+];
 
 const SETTINGS_TABS = [
   { id: "security" as const, label: "Security", icon: ShieldCheck },
@@ -1200,9 +1210,9 @@ export const Settings: React.FC<SettingsProps> = ({
         </h3>
         <p className="settings-hint">
           The wallet locks after this period of inactivity and drops every decrypted
-          private key from memory. It also locks immediately when your operating
-          system session locks or your computer sleeps, whatever the idle timeout
-          is set to.
+          private key from memory. On desktop it also locks immediately when your
+          operating system session locks or your computer sleeps, whatever the idle
+          timeout is set to.
         </p>
         <div className="pref-list">
           <div className="pref-row">
@@ -1225,6 +1235,38 @@ export const Settings: React.FC<SettingsProps> = ({
               </select>
             </div>
           </div>
+          {isMobilePlatform() && (
+            <div className="pref-row">
+              <div className="pref-row-info">
+                <strong>When the app is in the background</strong>
+                <span>
+                  Switching apps or locking the screen. The master password is
+                  always required after a lock.
+                </span>
+              </div>
+              <div className="pref-control">
+                <select
+                  id="background-lock-select"
+                  className="select-control"
+                  value={preferences.backgroundLock}
+                  onChange={(e) => {
+                    const option = BACKGROUND_LOCK_OPTIONS.find(
+                      (item) => item.value === e.target.value,
+                    );
+                    if (option) {
+                      onPreferencesChange({ backgroundLock: option.value });
+                    }
+                  }}
+                >
+                  {BACKGROUND_LOCK_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
         </div>
         <button
           type="button"

@@ -8,36 +8,36 @@ The Android artifacts below are built and signed locally.
 
 ## APK (sideload / testing)
 
-`SteemVault-0.1.1-universal.apk`
+`SteemVault-0.1.2-universal.apk`
 
 - Package: `com.steempro.vault`
-- Version: `0.1.1` (versionCode `1001`)
+- Version: `0.1.2` (versionCode `1002`)
 - Min SDK: 24 (Android 7.0)
 - Target SDK: 37
 - ABIs: `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`
 - Signature: APK Signature Scheme v2, `CN=Steem Vault, O=SteemPro, OU=Wallet` (covered on every supported Android version, 7.0+)
 - Size: ~35.4 MB
-- SHA-256: `675777593391D02DF0D0E8496E124DEA0C7D8366440EABF528C8260DD0909A89`
+- SHA-256: `E3709B984A88F7D024B873E36AAAB1AC6E089942673C15D26D67770A19C67F61`
 
 Install on a connected device:
 
 ```powershell
-adb install -r .\SteemVault-0.1.1-universal.apk
+adb install -r .\SteemVault-0.1.2-universal.apk
 ```
 
 ## Google Play bundle (AAB)
 
-`SteemVault-0.1.1-universal.aab`
+`SteemVault-0.1.2-universal.aab`
 
 - Package: `com.steempro.vault`
-- Version: `0.1.1` (versionCode `1001`)
+- Version: `0.1.2` (versionCode `1002`)
 - Min SDK: 24 (Android 7.0)
 - Target SDK: 37
 - ABIs: `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`
 - Signature: JAR-signed with the upload key, `CN=Steem Vault, O=SteemPro, OU=Wallet`
 - Upload-key certificate SHA-256: `7A:EE:63:D2:FD:5A:0B:46:70:57:B9:9D:84:C0:C6:8A:E2:16:E0:28:C6:A9:51:E6:AF:75:7F:47:86:3A:33:66`
 - Size: ~20.4 MB
-- SHA-256: `E481B88EE77A157C77E1767EE7FCA890ABF8080EFC1C91D8CF2153A1E1E843AD`
+- SHA-256: `1EE833CD9AE7555C623304C7C04B1ADB979D46FD90823D79F2BA034E3209846B`
 
 Upload this file in Play Console. On the first upload, enroll in **Play App
 Signing**. Either let Google generate the app signing key and keep this
@@ -56,6 +56,11 @@ self-managed app signing key is not.
   OS session open the vault, which defeats the master password.
 - Sensitive operations require a native confirmation. Higher-risk operations
   also require the master password again in the native prompt.
+- The vault locks after the idle timeout, and on desktop when the OS session
+  locks or the machine sleeps. On Android the background policy in Settings
+  chooses whether the vault locks immediately, stays unlocked for 1, 5 or 15
+  minutes, or locks only when the device locks; the master password is always
+  required after a lock.
 - Private keys can be imported from a JSON key file, a SteemKeychain `.kc`
   export, or pasted into a native prompt. Pasted keys are matched to the
   account's on-chain posting, active, owner and memo authorities in Rust, so

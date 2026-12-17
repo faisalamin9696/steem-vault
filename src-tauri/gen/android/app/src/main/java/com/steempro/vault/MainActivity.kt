@@ -25,6 +25,7 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { nightMode },
     )
     super.onCreate(savedInstanceState)
+    PlatformFactor.registerScreenOff(this)
 
     // Android WebView reports `env(safe-area-inset-*)` as 0px, so the system
     // bars would overlap the web UI. Pad the native content container instead

@@ -7,6 +7,8 @@ const LEGACY_THEME_KEY = "steem_theme";
 export type ThemeMode = "dark" | "light" | "system";
 export type CurrencyCode = "USD" | "SBD";
 export type NumberFormat = "comma" | "dot" | "space";
+/** Mobile only: what happens to the vault when the app leaves the foreground. */
+export type BackgroundLock = "immediate" | "1m" | "5m" | "15m" | "device";
 
 export interface AppPreferences {
   theme: ThemeMode;
@@ -14,6 +16,7 @@ export interface AppPreferences {
   currency: CurrencyCode;
   numberFormat: NumberFormat;
   reduceMotion: boolean;
+  backgroundLock: BackgroundLock;
 }
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
@@ -22,6 +25,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   currency: "USD",
   numberFormat: "comma",
   reduceMotion: false,
+  backgroundLock: "immediate",
 };
 
 function isTheme(value: unknown): value is ThemeMode {
@@ -34,6 +38,33 @@ function isCurrency(value: unknown): value is CurrencyCode {
 
 function isNumberFormat(value: unknown): value is NumberFormat {
   return value === "comma" || value === "dot" || value === "space";
+}
+
+function isBackgroundLock(value: unknown): value is BackgroundLock {
+  return (
+    value === "immediate" ||
+    value === "1m" ||
+    value === "5m" ||
+    value === "15m" ||
+    value === "device"
+  );
+}
+
+/** How long the vault may stay unlocked in the background, in milliseconds.
+ * `null` means "do not lock on background at all" (device-lock policy). */
+export function backgroundLockGraceMs(mode: BackgroundLock): number | null {
+  switch (mode) {
+    case "immediate":
+      return 0;
+    case "1m":
+      return 60_000;
+    case "5m":
+      return 5 * 60_000;
+    case "15m":
+      return 15 * 60_000;
+    case "device":
+      return null;
+  }
 }
 
 function readLegacyTheme(): ThemeMode {
@@ -66,6 +97,9 @@ export function getPreferences(): AppPreferences {
         ? parsed.numberFormat
         : DEFAULT_PREFERENCES.numberFormat,
       reduceMotion: Boolean(parsed.reduceMotion),
+      backgroundLock: isBackgroundLock(parsed.backgroundLock)
+        ? parsed.backgroundLock
+        : DEFAULT_PREFERENCES.backgroundLock,
     };
   } catch {
     return { ...DEFAULT_PREFERENCES };

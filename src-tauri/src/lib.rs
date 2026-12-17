@@ -2110,6 +2110,13 @@ async fn platform_rotate_native(app: AppHandle) -> Result<HardwareEnableResult, 
     .map_err(|error| format!("Device unlock task failed: {error}"))?
 }
 
+/// Android only: true once if the device screen turned off since the previous
+/// call. The webview uses it for the "lock only when the device locks" policy.
+#[tauri::command]
+fn device_screen_lock_seen() -> bool {
+    platform::consume_screen_off()
+}
+
 #[tauri::command]
 async fn vault_security_status(app: AppHandle) -> Result<SecurityStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -4718,6 +4725,7 @@ pub fn run() {
             vault_verify_native,
             vault_change_password_native,
             vault_security_status,
+            device_screen_lock_seen,
             hardware_enable_native,
             hardware_disable_native,
             hardware_rotate_native,

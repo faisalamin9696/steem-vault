@@ -1,6 +1,10 @@
 package com.steempro.vault;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
@@ -52,6 +56,45 @@ public final class PlatformFactor {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private PlatformFactor() {}
+
+    /** Set when the screen turns off, i.e. the user locked the device. */
+    private static volatile boolean screenOffSeen = false;
+    private static boolean screenReceiverRegistered = false;
+
+    /**
+     * Watch for the device locking. The flag is consumed by Rust when the app
+     * returns to the foreground, so the "only when the device locks" policy can
+     * tell a device lock apart from an ordinary app switch.
+     */
+    @Keep
+    public static void registerScreenOff(Activity activity) {
+        if (screenReceiverRegistered) {
+            return;
+        }
+        Context context = activity.getApplicationContext();
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context ctx, Intent intent) {
+                if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                    screenOffSeen = true;
+                }
+            }
+        };
+        ContextCompat.registerReceiver(
+                context,
+                receiver,
+                new IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
+        screenReceiverRegistered = true;
+    }
+
+    /** True once if the screen turned off since the previous call. */
+    @Keep
+    public static boolean consumeScreenOff() {
+        boolean seen = screenOffSeen;
+        screenOffSeen = false;
+        return seen;
+    }
 
     /** Called from Rust to decide whether the device card is shown. */
     @Keep

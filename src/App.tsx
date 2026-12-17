@@ -19,7 +19,11 @@ import {
 } from "./lib/steem";
 import { vault } from "./lib/vault";
 import { clearAvatarCache } from "./lib/avatars";
-import { listenForOsLock, type OsLockReason } from "./lib/osLock";
+import {
+  isMobilePlatform,
+  listenForOsLock,
+  type OsLockReason,
+} from "./lib/osLock";
 import {
   getCachedTokenPrices,
   getTokenPrices,
@@ -29,6 +33,7 @@ import { normalizeNodeUrl } from "./lib/validation";
 import { isTestnetNode, setNetworkNode } from "./lib/network";
 import {
   AppPreferences,
+  backgroundLockGraceMs,
   getAutoLockMinutes,
   getPreferences,
   savePreferences,
@@ -304,16 +309,54 @@ function App() {
   );
 
   // Mobile OSes may throttle or freeze JS timers when the app is backgrounded,
-  // so lock as soon as the document is hidden. Desktop keeps the idle timer.
+  // so the idle timer alone cannot protect a hidden app. Follow the user's
+  // background policy instead: lock at once, stay unlocked for a grace period,
+  // or lock only when the device itself locks (screen-off broadcast).
   useEffect(() => {
-    if (!/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) return;
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") handleLockNow();
+    if (!isMobilePlatform()) return;
+    const policy = preferences.backgroundLock;
+    let hiddenAt = 0;
+
+    const lockWithNotice = (message: string) => {
+      handleLockNow();
+      showNotification("info", message);
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        if (isVaultUnlocked && policy === "immediate") handleLockNow();
+        return;
+      }
+      const away = hiddenAt ? Date.now() - hiddenAt : 0;
+      hiddenAt = 0;
+
+      // Ask Rust whether the screen turned off while we were gone. The flag is
+      // consumed on every resume so it cannot linger for a later policy.
+      void invoke<boolean>("device_screen_lock_seen")
+        .then((locked) => {
+          if (locked && policy === "device" && isVaultUnlocked) {
+            lockWithNotice("Wallet locked because the device locked.");
+          }
+        })
+        .catch(() => undefined);
+
+      if (!isVaultUnlocked) return;
+      const grace = backgroundLockGraceMs(policy);
+      if (grace !== null && away >= grace) {
+        lockWithNotice("Wallet locked while it was in the background.");
+      }
+    };
+
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () =>
       document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [handleLockNow]);
+  }, [
+    preferences.backgroundLock,
+    isVaultUnlocked,
+    handleLockNow,
+    showNotification,
+  ]);
 
   const applyUnlockedAccounts = (names: string[]) => {
     setIsVaultUnlocked(true);
@@ -658,6 +701,9 @@ function App() {
   // independently of the idle timer.
   useEffect(() => {
     if (!isVaultUnlocked) return;
+    // Mobile lock behaviour follows the background policy (including the
+    // Android screen-off broadcast), not the desktop wall-clock sleep check.
+    if (isMobilePlatform()) return;
     return listenForOsLock(handleOsLock);
   }, [isVaultUnlocked, handleOsLock]);
 
@@ -686,6 +732,18 @@ function App() {
     events.forEach((event) =>
       window.addEventListener(event, resetTimer, { passive: true }),
     );
+
+    // On mobile the background policy owns the hidden window. Pause the idle
+    // timer so it cannot fire behind the lock screen, then restart it with a
+    // full window when the user comes back within the grace period.
+    const mobile = isMobilePlatform();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") resetTimer();
+      else window.clearTimeout(timer);
+    };
+    if (mobile) {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     resetTimer();
 
     return () => {
@@ -693,6 +751,9 @@ function App() {
       events.forEach((event) =>
         window.removeEventListener(event, resetTimer),
       );
+      if (mobile) {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [isVaultUnlocked, autoLockMinutes, handleLockNow]);
 
